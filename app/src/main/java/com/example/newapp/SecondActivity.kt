@@ -24,8 +24,7 @@ import java.util.concurrent.Executors
 
 class SecondActivity : ComponentActivity() {
 
-    // ⚠️ REPLACE WITH YOUR LAPTOP IP
-    private val SERVER_URL = "http://http://127.0.0.1:5000"
+    private lateinit var serverUrl: String
 
     private lateinit var previewView: PreviewView
     private lateinit var faceOverlay: FaceOverlay
@@ -55,6 +54,7 @@ class SecondActivity : ComponentActivity() {
         // Get Data from MainActivity
         currentRegNo = intent.getStringExtra("USER_NAME") ?: "Unknown"
         isRegistrationMode = intent.getBooleanExtra("IS_REGISTER_MODE", false)
+        serverUrl = intent.getStringExtra("SERVER_URL") ?: AppServerConfig.serverUrl
 
         // Show Mode Toast
         if (isRegistrationMode) {
@@ -167,7 +167,7 @@ class SecondActivity : ComponentActivity() {
                 json.put("reg_no", currentRegNo)
                 json.put("embedding", org.json.JSONArray(embedding))
 
-                val response = sendPostRequest("$SERVER_URL/register", json)
+                val response = sendPostRequest("$serverUrl/register", json)
                 runOnUiThread {
                     Toast.makeText(this, "✅ Registered Successfully!", Toast.LENGTH_LONG).show()
                     finish() // Close screen after success
@@ -190,7 +190,7 @@ class SecondActivity : ComponentActivity() {
                 val json = JSONObject()
                 json.put("embedding", org.json.JSONArray(embedding))
 
-                val response = sendPostRequest("$SERVER_URL/mark_attendance", json)
+                val response = sendPostRequest("$serverUrl/mark_attendance", json)
                 val respJson = JSONObject(response)
 
                 runOnUiThread {
