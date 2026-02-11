@@ -25,7 +25,7 @@ import java.util.concurrent.Executors
 class SecondActivity : ComponentActivity() {
 
     // ⚠️ REPLACE WITH YOUR LAPTOP IP
-    private val SERVER_URL = "http://10.174.7.164:5000"
+    private val SERVER_URL = "http://http://127.0.0.1:5000"
 
     private lateinit var previewView: PreviewView
     private lateinit var faceOverlay: FaceOverlay
