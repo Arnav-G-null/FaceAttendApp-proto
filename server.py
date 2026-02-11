@@ -98,6 +98,12 @@ def unregister_mdns_service() -> None:
             zeroconf.close()
 
 
+
+
+@app.get("/")
+def root() -> Dict[str, object]:
+    return {"service": "FaceAttend Server", "framework": "fastapi", "port": PORT}
+
 @app.get("/ping")
 def ping() -> str:
     return "PONG"
