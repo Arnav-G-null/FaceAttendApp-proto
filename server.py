@@ -1,98 +1,154 @@
-from flask import Flask, request, jsonify
-import json
-import os
+import atexit
 import datetime
+import json
 import math
+import os
+import signal
+import socket
+from contextlib import suppress
+from typing import Dict, List, Optional
 
-app = Flask(__name__)
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+from zeroconf import IPVersion, ServiceInfo, Zeroconf
+
+app = FastAPI(title="FaceAttend Server")
 
 # CONFIG
 DATABASE_FILE = "student_embeddings.json"
 ATTENDANCE_LOG = "attendance.csv"
+MATCH_THRESHOLD = 1.0
+HOST = "0.0.0.0"
+PORT = 5000
+MDNS_SERVICE_NAME = "FaceAttend Server._faceattend._tcp.local."
+MDNS_SERVICE_TYPE = "_faceattend._tcp.local."
+
+zeroconf: Optional[Zeroconf] = None
+service_info: Optional[ServiceInfo] = None
+
+
+class RegistrationCheckRequest(BaseModel):
+    reg_no: str = Field(min_length=1)
+
+
+class RegisterRequest(BaseModel):
+    reg_no: str = Field(min_length=1)
+    embedding: List[float] = Field(min_length=1)
+
+
+class AttendanceRequest(BaseModel):
+    embedding: List[float] = Field(min_length=1)
+
 
 # Load existing database
 if os.path.exists(DATABASE_FILE):
-    with open(DATABASE_FILE, 'r') as f:
-        student_db = json.load(f)
+    with open(DATABASE_FILE, "r", encoding="utf-8") as f:
+        student_db: Dict[str, List[float]] = json.load(f)
 else:
     student_db = {}
 
-def calculate_distance(emb1, emb2):
-    """Euclidean distance between two 128-D vectors"""
-    sum_diff = 0
+
+def calculate_distance(emb1: List[float], emb2: List[float]) -> float:
+    """Euclidean distance between two vectors."""
+    sum_diff = 0.0
     for i in range(len(emb1)):
         diff = emb1[i] - emb2[i]
         sum_diff += diff * diff
     return math.sqrt(sum_diff)
 
-@app.route('/ping', methods=['GET'])
-def ping():
-    return "PONG", 200
 
-@app.route('/check_registration', methods=['POST'])
-def check_registration():
-    data = request.get_json()
-    reg_no = data.get('reg_no')
+def get_local_ip() -> str:
+    """Best-effort local LAN IP discovery for mDNS advertisement."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
 
-    if not reg_no:
-        return jsonify({'error': 'Registration number is required'}), 400
 
-    exists = reg_no in student_db
-    return jsonify({'exists': exists})
+def register_mdns_service() -> None:
+    global zeroconf, service_info
 
-@app.route('/register', methods=['POST'])
-def register_student():
-    """Receives an embedding and saves it mapped to a Reg No."""
-    data = request.json
-    reg_no = data.get("reg_no")
-    embedding = data.get("embedding") # List of 128 floats
+    local_ip = get_local_ip()
+    zeroconf = Zeroconf(ip_version=IPVersion.V4Only)
 
-    if not reg_no or not embedding:
-        return jsonify({"error": "Missing data"}), 400
+    service_info = ServiceInfo(
+        type_=MDNS_SERVICE_TYPE,
+        name=MDNS_SERVICE_NAME,
+        addresses=[socket.inet_aton(local_ip)],
+        port=PORT,
+        properties={"path": "/"},
+        server="faceattend.local.",
+    )
+    zeroconf.register_service(service_info)
+    print(f"📡 mDNS registered: {MDNS_SERVICE_NAME} -> {local_ip}:{PORT}")
 
-    # Save to memory and file
-    student_db[reg_no] = embedding
-    with open(DATABASE_FILE, 'w') as f:
+
+def unregister_mdns_service() -> None:
+    global zeroconf, service_info
+
+    if zeroconf and service_info:
+        with suppress(Exception):
+            zeroconf.unregister_service(service_info)
+    if zeroconf:
+        with suppress(Exception):
+            zeroconf.close()
+
+
+@app.get("/ping")
+def ping() -> str:
+    return "PONG"
+
+
+@app.post("/check_registration")
+def check_registration(payload: RegistrationCheckRequest) -> Dict[str, bool]:
+    return {"exists": payload.reg_no in student_db}
+
+
+@app.post("/register")
+def register_student(payload: RegisterRequest) -> Dict[str, bool]:
+    student_db[payload.reg_no] = payload.embedding
+    with open(DATABASE_FILE, "w", encoding="utf-8") as f:
         json.dump(student_db, f)
 
-    print(f"✅ Registered Student: {reg_no}")
-    return jsonify({"success": True})
+    print(f"✅ Registered Student: {payload.reg_no}")
+    return {"success": True}
 
-@app.route('/mark_attendance', methods=['POST'])
-def mark_attendance():
-    """Receives a live embedding and finds the closest match."""
-    data = request.json
-    live_embedding = data.get("embedding")
-    
-    if not live_embedding:
-        return jsonify({"error": "No embedding provided"}), 400
 
+@app.post("/mark_attendance")
+def mark_attendance(payload: AttendanceRequest) -> Dict[str, object]:
     best_match_id = None
-    shortest_distance = 10.0 # Start with a high number
+    shortest_distance = 10.0
 
-    # Compare against ALL registered students
     for reg_no, stored_embedding in student_db.items():
-        dist = calculate_distance(live_embedding, stored_embedding)
+        dist = calculate_distance(payload.embedding, stored_embedding)
         if dist < shortest_distance:
             shortest_distance = dist
             best_match_id = reg_no
 
-    # MATCH THRESHOLD (Adjust if needed, 0.8 to 1.0 is standard for FaceNet)
-    if shortest_distance < 1.0: 
-        # Log attendance
+    if best_match_id and shortest_distance < MATCH_THRESHOLD:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with open(ATTENDANCE_LOG, "a") as f:
+        with open(ATTENDANCE_LOG, "a", encoding="utf-8") as f:
             f.write(f"{best_match_id},{timestamp},PRESENT\n")
-            
-        print(f"✅ Attendance Marked: {best_match_id} (Dist: {shortest_distance:.2f})")
-        return jsonify({
-            "success": True, 
-            "match_id": best_match_id,
-            "distance": shortest_distance
-        })
-    else:
-        print(f"❌ No Match Found. Closest was {best_match_id} (Dist: {shortest_distance:.2f})")
-        return jsonify({"success": False, "message": "Face not recognized"}), 401
 
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+        print(f"✅ Attendance Marked: {best_match_id} (Dist: {shortest_distance:.2f})")
+        return {
+            "success": True,
+            "match_id": best_match_id,
+            "distance": shortest_distance,
+        }
+
+    print(f"❌ No Match Found. Closest was {best_match_id} (Dist: {shortest_distance:.2f})")
+    raise HTTPException(status_code=401, detail={"success": False, "message": "Face not recognized"})
+
+
+def _signal_handler(signum, frame):  # type: ignore[no-untyped-def]
+    unregister_mdns_service()
+
+
+if __name__ == "__main__":
+    register_mdns_service()
+    atexit.register(unregister_mdns_service)
+    signal.signal(signal.SIGINT, _signal_handler)
+    signal.signal(signal.SIGTERM, _signal_handler)
+
+    uvicorn.run(app, host=HOST, port=PORT)
