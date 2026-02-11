@@ -1,6 +1,9 @@
 package com.example.newapp
 
+import android.content.Context
 import android.content.Intent
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.Bundle
 import android.util.Log
 import android.widget.Button
@@ -19,8 +22,13 @@ import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
 
-    // ⚠️ REPLACE WITH YOUR LAPTOP IP
-    private val SERVER_URL = "http://10.174.7.164:5000"
+    private var serverUrl = AppServerConfig.serverUrl
+    private var discoveryStarted = false
+    private var resolvedServer = false
+
+    private lateinit var nsdManager: NsdManager
+    private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var resolveListener: NsdManager.ResolveListener? = null
 
     private lateinit var etRegNo: EditText
     private lateinit var btnAttendance: Button
@@ -40,7 +48,9 @@ class MainActivity : ComponentActivity() {
         serverStatusIcon = findViewById(R.id.serverStatusIcon)
         serverStatusText = findViewById(R.id.serverStatusText)
 
-        // Check Server Status on App Start
+        nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
+
+        discoverServerViaMdns()
         checkServerStatus()
 
         btnAttendance.setOnClickListener {
@@ -62,18 +72,90 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        stopMdnsDiscovery()
+    }
+
     private fun startCameraActivity(regNo: String, isRegistration: Boolean) {
         val intent = Intent(this, SecondActivity::class.java)
         intent.putExtra("USER_NAME", regNo)
         intent.putExtra("IS_REGISTER_MODE", isRegistration)
+        intent.putExtra("SERVER_URL", serverUrl)
         startActivity(intent)
+    }
+
+    private fun discoverServerViaMdns() {
+        resolveListener = object : NsdManager.ResolveListener {
+            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                Log.w("mDNS", "Resolve failed: $errorCode")
+            }
+
+            override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                val rawHost = serviceInfo.host?.hostAddress ?: return
+                val host = if (":" in rawHost && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
+                serverUrl = "http://$host:${serviceInfo.port}"
+                AppServerConfig.serverUrl = serverUrl
+                resolvedServer = true
+                Log.i("mDNS", "Resolved server URL: $serverUrl")
+                checkServerStatus()
+            }
+        }
+
+        discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {
+                discoveryStarted = true
+                Log.i("mDNS", "Discovery started for $regType")
+            }
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                val sameType = serviceInfo.serviceType.startsWith(AppServerConfig.SERVICE_TYPE)
+                if (sameType) {
+                    Log.i("mDNS", "Found service: ${serviceInfo.serviceName} (${serviceInfo.serviceType})")
+                    nsdManager.resolveService(serviceInfo, resolveListener)
+                }
+            }
+
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                Log.w("mDNS", "Service lost: ${serviceInfo.serviceName}")
+                resolvedServer = false
+                updateServerStatus(false)
+            }
+
+            override fun onDiscoveryStopped(serviceType: String) {
+                discoveryStarted = false
+            }
+
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                discoveryStarted = false
+                Log.e("mDNS", "Start discovery failed: $errorCode")
+            }
+
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                Log.e("mDNS", "Stop discovery failed: $errorCode")
+            }
+        }
+
+        nsdManager.discoverServices(
+            AppServerConfig.SERVICE_TYPE,
+            NsdManager.PROTOCOL_DNS_SD,
+            discoveryListener
+        )
+    }
+
+    private fun stopMdnsDiscovery() {
+        if (discoveryStarted && discoveryListener != null) {
+            kotlin.runCatching {
+                nsdManager.stopServiceDiscovery(discoveryListener)
+            }
+        }
     }
 
     private fun checkServerStatus() {
         val executor = Executors.newSingleThreadExecutor()
         executor.execute {
             try {
-                val url = URL("$SERVER_URL/ping")
+                val url = URL("$serverUrl/ping")
                 val conn = url.openConnection() as HttpURLConnection
                 conn.connectTimeout = 3000
 
@@ -84,6 +166,9 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) {
                 updateServerStatus(false)
+                if (!resolvedServer) {
+                    Log.w("ServerStatus", "mDNS not yet resolved; using default URL")
+                }
                 Log.e("ServerStatus", "Failed to connect", e)
             }
         }
@@ -94,7 +179,7 @@ class MainActivity : ComponentActivity() {
         executor.execute {
             try {
                 val json = JSONObject().put("reg_no", regNo)
-                val response = sendPostRequest("$SERVER_URL/check_registration", json)
+                val response = sendPostRequest("$serverUrl/check_registration", json)
                 val respJson = JSONObject(response)
 
                 runOnUiThread {
@@ -125,7 +210,8 @@ class MainActivity : ComponentActivity() {
         writer.write(json.toString())
         writer.flush()
 
-        return conn.inputStream.bufferedReader().use { it.readText() }
+        val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+        return stream?.bufferedReader()?.use { it.readText() } ?: ""
     }
 
     private fun updateServerStatus(isConnected: Boolean) {
