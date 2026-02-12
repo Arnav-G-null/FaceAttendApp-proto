@@ -153,6 +153,8 @@ def register_student(data: RegisterRequest) -> dict[str, object]:
     if not data.embedding:
         return {"success": False, "message": "Embedding is required"}
 
+def register_student(data: RegisterRequest) -> dict[str, bool]:
+    """Save a student embedding locally in JSON storage."""
     store.student_db[data.reg_no] = data.embedding
     store.save()
     print(f"✅ Registered Student: {data.reg_no}")
