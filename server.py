@@ -138,31 +138,34 @@ atexit.register(unregister_mdns)
 
 
 @app.get("/ping")
-def ping() -> dict[str, str]:
+def ping():
     return {"status": "PONG"}
 
 
 @app.post("/check_registration")
-def check_registration(data: RegistrationCheckRequest) -> dict[str, bool]:
+def check_registration(data: RegistrationCheckRequest):
     return {"exists": data.reg_no in store.student_db}
 
 
 @app.post("/register")
-def register_student(data: RegisterRequest) -> dict[str, object]:
+def register_student(data: RegisterRequest):
     """Save a student embedding locally in JSON storage."""
     if not data.embedding:
         return {"success": False, "message": "Embedding is required"}
 
-def register_student(data: RegisterRequest) -> dict[str, bool]:
-    """Save a student embedding locally in JSON storage."""
-    store.student_db[data.reg_no] = data.embedding
-    store.save()
-    print(f"✅ Registered Student: {data.reg_no}")
+    try:
+        store.student_db[data.reg_no] = [float(v) for v in data.embedding]
+        store.save()
+    except Exception as exc:
+        print(f"Registration failed for {data.reg_no}: {exc}")
+        return {"success": False, "message": "Failed to save embedding"}
+
+    print(f"Registered student: {data.reg_no}")
     return {"success": True}
 
 
 @app.post("/mark_attendance")
-def mark_attendance(data: AttendanceRequest) -> dict[str, object]:
+def mark_attendance(data: AttendanceRequest):
     """Find nearest stored embedding and mark attendance if within threshold."""
     if not store.student_db:
         return {"success": False, "message": "No registered students"}
@@ -190,14 +193,14 @@ def mark_attendance(data: AttendanceRequest) -> dict[str, object]:
         with open(ATTENDANCE_LOG, "a", encoding="utf-8") as file:
             file.write(f"{best_match_id},{timestamp},PRESENT\n")
 
-        print(f"✅ Attendance Marked: {best_match_id} (Dist: {shortest_distance:.2f})")
+        print(f"Attendance marked: {best_match_id} (Dist: {shortest_distance:.2f})")
         return {
             "success": True,
             "match_id": best_match_id,
             "distance": shortest_distance,
         }
 
-    print(f"❌ No Match Found. Closest was {best_match_id} (Dist: {shortest_distance:.2f})")
+    print(f"No match found. Closest was {best_match_id} (Dist: {shortest_distance:.2f})")
     return {"success": False, "message": "Face not recognized"}
 
 
