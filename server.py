@@ -9,6 +9,7 @@ import socket
 import threading
 from contextlib import suppress
 from typing import Dict, List
+from wsgiref.simple_server import make_server
 
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
@@ -44,6 +45,7 @@ class EmbeddingStore:
     def __init__(self, db_file: str) -> None:
         self.db_file = db_file
         self.student_db: Dict[str, List[float]] = {}
+        self._lock = threading.Lock()
         self._load()
 
     def _load(self) -> None:
@@ -51,12 +53,22 @@ class EmbeddingStore:
             self.student_db = {}
             return
 
-        with open(self.db_file, "r", encoding="utf-8") as file:
-            self.student_db = json.load(file)
+        try:
+            with open(self.db_file, "r", encoding="utf-8") as file:
+                raw = json.load(file)
+            self.student_db = {
+                str(reg): [float(v) for v in embedding]
+                for reg, embedding in raw.items()
+                if isinstance(embedding, list) and embedding
+            }
+        except Exception as exc:
+            print(f"Failed loading {self.db_file}: {exc}")
+            self.student_db = {}
 
     def save(self) -> None:
-        with open(self.db_file, "w", encoding="utf-8") as file:
-            json.dump(self.student_db, file)
+        with self._lock:
+            with open(self.db_file, "w", encoding="utf-8") as file:
+                json.dump(self.student_db, file)
 
 
 store = EmbeddingStore(DATABASE_FILE)
@@ -72,6 +84,22 @@ def calculate_distance(emb1: List[float], emb2: List[float]) -> float:
         diff = emb1[i] - emb2[i]
         sum_diff += diff * diff
     return math.sqrt(sum_diff)
+
+
+def parse_embedding(value: object) -> List[float] | None:
+    if not isinstance(value, list) or not value:
+        return None
+
+    try:
+        parsed = [float(v) for v in value]
+    except (TypeError, ValueError):
+        return None
+
+    for v in parsed:
+        if not math.isfinite(v):
+            return None
+
+    return parsed
 
 
 def get_local_ipv4() -> str:
@@ -122,16 +150,12 @@ def unregister_mdns() -> None:
     service_info = None
 
 
-@app.on_event("startup")
-def startup_event() -> None:
+def start_mdns_background() -> None:
     global mdns_thread
+    if mdns_thread and mdns_thread.is_alive():
+        return
     mdns_thread = threading.Thread(target=register_mdns_safe, daemon=True)
     mdns_thread.start()
-
-
-@app.on_event("shutdown")
-def shutdown_event() -> None:
-    unregister_mdns()
 
 
 atexit.register(unregister_mdns)
@@ -205,6 +229,7 @@ def mark_attendance(data: AttendanceRequest):
 
 
 if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run("server:app", host="0.0.0.0", port=SERVER_PORT, reload=False)
+    start_mdns_background()
+    print(f"Starting WSGI server on 0.0.0.0:{SERVER_PORT}")
+    with make_server("0.0.0.0", SERVER_PORT, app) as httpd:
+        httpd.serve_forever()
