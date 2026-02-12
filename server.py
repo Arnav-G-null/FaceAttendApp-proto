@@ -11,7 +11,8 @@ from contextlib import suppress
 from typing import Dict, List
 from wsgiref.simple_server import make_server
 
-from flask import Flask, jsonify, request
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
 from zeroconf import ServiceInfo, Zeroconf
 
 # CONFIG
@@ -22,7 +23,20 @@ SERVICE_NAME = "FaceAttend Server"
 SERVER_PORT = int(os.getenv("PORT", "5000"))
 MATCH_THRESHOLD = float(os.getenv("MATCH_THRESHOLD", "1.0"))
 
-app = Flask(__name__)
+app = FastAPI(title="FaceAttend Server", version="1.1.0")
+
+
+class RegistrationCheckRequest(BaseModel):
+    reg_no: str = Field(min_length=1)
+
+
+class RegisterRequest(BaseModel):
+    reg_no: str = Field(min_length=1)
+    embedding: List[float]
+
+
+class AttendanceRequest(BaseModel):
+    embedding: List[float]
 
 
 class EmbeddingStore:
@@ -149,82 +163,69 @@ atexit.register(unregister_mdns)
 
 @app.get("/ping")
 def ping():
-    return jsonify({"status": "PONG"})
+    return {"status": "PONG"}
 
 
 @app.post("/check_registration")
-def check_registration():
-    data = request.get_json(silent=True) or {}
-    reg_no = str(data.get("reg_no", "")).strip()
-    if not reg_no:
-        return jsonify({"exists": False, "message": "reg_no is required"}), 400
-    return jsonify({"exists": reg_no in store.student_db})
+def check_registration(data: RegistrationCheckRequest):
+    return {"exists": data.reg_no in store.student_db}
 
 
 @app.post("/register")
-def register_student():
-    data = request.get_json(silent=True) or {}
-    reg_no = str(data.get("reg_no", "")).strip()
-    embedding = parse_embedding(data.get("embedding"))
-
-    if not reg_no:
-        return jsonify({"success": False, "message": "reg_no is required"}), 400
-    if embedding is None:
-        return jsonify({"success": False, "message": "Valid embedding is required"}), 400
+def register_student(data: RegisterRequest):
+    """Save a student embedding locally in JSON storage."""
+    if not data.embedding:
+        return {"success": False, "message": "Embedding is required"}
 
     try:
-        store.student_db[reg_no] = embedding
+        store.student_db[data.reg_no] = [float(v) for v in data.embedding]
         store.save()
     except Exception as exc:
-        print(f"Registration failed for {reg_no}: {exc}")
-        return jsonify({"success": False, "message": "Failed to save embedding"}), 500
+        print(f"Registration failed for {data.reg_no}: {exc}")
+        return {"success": False, "message": "Failed to save embedding"}
 
-    print(f"Registered student: {reg_no} (dim={len(embedding)})")
-    return jsonify({"success": True, "dimension": len(embedding)})
+    print(f"Registered student: {data.reg_no}")
+    return {"success": True}
 
 
 @app.post("/mark_attendance")
-def mark_attendance():
-    data = request.get_json(silent=True) or {}
-    live_embedding = parse_embedding(data.get("embedding"))
-
-    if live_embedding is None:
-        return jsonify({"success": False, "message": "No valid embedding provided"}), 400
-
+def mark_attendance(data: AttendanceRequest):
+    """Find nearest stored embedding and mark attendance if within threshold."""
     if not store.student_db:
-        return jsonify({"success": False, "message": "No registered students"}), 404
+        return {"success": False, "message": "No registered students"}
+
+    if not data.embedding:
+        return {"success": False, "message": "No embedding provided"}
 
     best_match_id: str | None = None
     shortest_distance = float("inf")
 
     for reg_no, stored_embedding in store.student_db.items():
-        if len(stored_embedding) != len(live_embedding):
+        if len(stored_embedding) != len(data.embedding):
             continue
 
-        dist = calculate_distance(live_embedding, stored_embedding)
+        dist = calculate_distance(data.embedding, stored_embedding)
         if dist < shortest_distance:
             shortest_distance = dist
             best_match_id = reg_no
 
     if best_match_id is None:
-        return jsonify({"success": False, "message": "No compatible embeddings found"}), 400
+        return {"success": False, "message": "No compatible embeddings found"}
 
-    if shortest_distance < MATCH_THRESHOLD:
+    if shortest_distance < MATCH_THRESHOLD and best_match_id:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(ATTENDANCE_LOG, "a", encoding="utf-8") as file:
             file.write(f"{best_match_id},{timestamp},PRESENT\n")
 
-        print(f"Attendance marked: {best_match_id} (distance={shortest_distance:.4f})")
-        return jsonify(
-            {
-                "success": True,
-                "match_id": best_match_id,
-                "distance": shortest_distance,
-            }
-        )
+        print(f"Attendance marked: {best_match_id} (Dist: {shortest_distance:.2f})")
+        return {
+            "success": True,
+            "match_id": best_match_id,
+            "distance": shortest_distance,
+        }
 
-    print(f"No match found. Closest={best_match_id} distance={shortest_distance:.4f}")
-    return jsonify({"success": False, "message": "Face not recognized"}), 401
+    print(f"No match found. Closest was {best_match_id} (Dist: {shortest_distance:.2f})")
+    return {"success": False, "message": "Face not recognized"}
 
 
 if __name__ == "__main__":
