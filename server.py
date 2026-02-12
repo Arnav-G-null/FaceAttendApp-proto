@@ -31,11 +31,11 @@ class RegistrationCheckRequest(BaseModel):
 
 class RegisterRequest(BaseModel):
     reg_no: str = Field(min_length=1)
-    embedding: List[float] = Field(min_length=128, max_length=128)
+    embedding: List[float]
 
 
 class AttendanceRequest(BaseModel):
-    embedding: List[float] = Field(min_length=128, max_length=128)
+    embedding: List[float]
 
 
 class EmbeddingStore:
@@ -66,7 +66,7 @@ mdns_thread: threading.Thread | None = None
 
 
 def calculate_distance(emb1: List[float], emb2: List[float]) -> float:
-    """Euclidean distance between two 128-D vectors."""
+    """Euclidean distance between two vectors with equal dimensionality."""
     sum_diff = 0.0
     for i in range(len(emb1)):
         diff = emb1[i] - emb2[i]
@@ -148,6 +148,11 @@ def check_registration(data: RegistrationCheckRequest) -> dict[str, bool]:
 
 
 @app.post("/register")
+def register_student(data: RegisterRequest) -> dict[str, object]:
+    """Save a student embedding locally in JSON storage."""
+    if not data.embedding:
+        return {"success": False, "message": "Embedding is required"}
+
 def register_student(data: RegisterRequest) -> dict[str, bool]:
     """Save a student embedding locally in JSON storage."""
     store.student_db[data.reg_no] = data.embedding
@@ -162,14 +167,23 @@ def mark_attendance(data: AttendanceRequest) -> dict[str, object]:
     if not store.student_db:
         return {"success": False, "message": "No registered students"}
 
+    if not data.embedding:
+        return {"success": False, "message": "No embedding provided"}
+
     best_match_id: str | None = None
     shortest_distance = float("inf")
 
     for reg_no, stored_embedding in store.student_db.items():
+        if len(stored_embedding) != len(data.embedding):
+            continue
+
         dist = calculate_distance(data.embedding, stored_embedding)
         if dist < shortest_distance:
             shortest_distance = dist
             best_match_id = reg_no
+
+    if best_match_id is None:
+        return {"success": False, "message": "No compatible embeddings found"}
 
     if shortest_distance < MATCH_THRESHOLD and best_match_id:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
