@@ -2,6 +2,8 @@ package com.example.newapp.data.repository
 
 import android.util.Log
 import com.example.newapp.AppServerConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
@@ -20,16 +22,20 @@ class AttendanceRepository {
         name: String,
         embedding: FloatArray,
         photoBase64: String? = null
-    ): RegistrationResult {
-        return try {
+    ): RegistrationResult = withContext(Dispatchers.IO) {
+        try {
             val json = JSONObject().apply {
                 put("reg_no", registrationNumber)  // Server expects "reg_no"
                 put("embedding", JSONArray(embedding.toList()))
             }
 
             Log.d("Repository", "Registering: $registrationNumber with ${embedding.size}D embedding")
+            Log.d("Repository", "Server URL: ${getServerUrl()}/register")
 
             val result = sendPostRequest("${getServerUrl()}/register", json)
+
+            Log.d("Repository", "Response code: ${result.statusCode}")
+            Log.d("Repository", "Response body: ${result.body}")
 
             if (result.statusCode in 200..299) {
                 val responseJson = JSONObject(result.body.ifBlank { "{}" })
@@ -47,9 +53,10 @@ class AttendanceRepository {
             }
         } catch (e: Exception) {
             Log.e("Repository", "Error: ${e.message}", e)
+            e.printStackTrace()
             RegistrationResult(
                 success = false,
-                message = "Error: ${e.message}"
+                message = "Error: ${e.message ?: "Unknown error"}"
             )
         }
     }
@@ -57,8 +64,8 @@ class AttendanceRepository {
     /**
      * Get face embeddings for a registered user
      */
-    suspend fun getEmbeddings(registrationNumber: String): EmbeddingResult {
-        return try {
+    suspend fun getEmbeddings(registrationNumber: String): EmbeddingResult = withContext(Dispatchers.IO) {
+        try {
             val result = sendGetRequest("${getServerUrl()}/embeddings/$registrationNumber")
 
             if (result.statusCode in 200..299) {
@@ -100,8 +107,8 @@ class AttendanceRepository {
     suspend fun markAttendance(
         registrationNumber: String,
         similarity: Float
-    ): AttendanceResult {
-        return try {
+    ): AttendanceResult = withContext(Dispatchers.IO) {
+        try {
             val json = JSONObject().apply {
                 put("registrationNumber", registrationNumber)
                 put("similarity", similarity)
@@ -127,7 +134,7 @@ class AttendanceRepository {
             Log.e("Repository", "Error marking attendance: ${e.message}", e)
             AttendanceResult(
                 success = false,
-                message = "Error: ${e.message}"
+                message = "Error: ${e.message ?: "Unknown error"}"
             )
         }
     }
@@ -135,38 +142,54 @@ class AttendanceRepository {
     private data class ApiResponse(val statusCode: Int, val body: String)
 
     private fun sendPostRequest(urlString: String, json: JSONObject): ApiResponse {
-        val url = URL(urlString)
-        val conn = url.openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.doOutput = true
-        conn.connectTimeout = 5000
-        conn.readTimeout = 8000
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL(urlString)
+            conn = url.openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.doOutput = true
+            conn.connectTimeout = 10000
+            conn.readTimeout = 10000
 
-        OutputStreamWriter(conn.outputStream).use { writer ->
-            writer.write(json.toString())
-            writer.flush()
+            OutputStreamWriter(conn.outputStream).use { writer ->
+                writer.write(json.toString())
+                writer.flush()
+            }
+
+            val statusCode = conn.responseCode
+            val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+
+            return ApiResponse(statusCode, body)
+        } catch (e: Exception) {
+            Log.e("Repository", "POST request failed: ${e.message}", e)
+            throw e
+        } finally {
+            conn?.disconnect()
         }
-
-        val statusCode = conn.responseCode
-        val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
-        val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
-
-        return ApiResponse(statusCode, body)
     }
 
     private fun sendGetRequest(urlString: String): ApiResponse {
-        val url = URL(urlString)
-        val conn = url.openConnection() as HttpURLConnection
-        conn.requestMethod = "GET"
-        conn.connectTimeout = 5000
-        conn.readTimeout = 8000
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL(urlString)
+            conn = url.openConnection() as HttpURLConnection
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 10000
+            conn.readTimeout = 10000
 
-        val statusCode = conn.responseCode
-        val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
-        val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val statusCode = conn.responseCode
+            val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
 
-        return ApiResponse(statusCode, body)
+            return ApiResponse(statusCode, body)
+        } catch (e: Exception) {
+            Log.e("Repository", "GET request failed: ${e.message}", e)
+            throw e
+        } finally {
+            conn?.disconnect()
+        }
     }
 }
 
