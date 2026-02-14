@@ -9,6 +9,7 @@ import socket
 import threading
 from contextlib import suppress
 from typing import Dict, List
+from wsgiref.simple_server import make_server
 
 from flask import Flask, jsonify, request
 from zeroconf import ServiceInfo, Zeroconf
