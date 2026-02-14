@@ -14,6 +14,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
+
 import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -99,6 +100,10 @@ class MainActivity : ComponentActivity() {
                 AppServerConfig.serverUrl = serverUrl
                 resolvedServer = true
                 Log.i("mDNS", "Resolved server URL: $serverUrl")
+
+                // Reset Retrofit when server URL changes
+
+
                 checkServerStatus()
             }
         }
