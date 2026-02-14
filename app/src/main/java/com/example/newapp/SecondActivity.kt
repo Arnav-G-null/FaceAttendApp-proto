@@ -198,6 +198,7 @@ class SecondActivity : ComponentActivity() {
         executor.execute {
             try {
                 val json = JSONObject()
+                json.put("reg_no", currentRegNo)
                 json.put("embedding", org.json.JSONArray(embedding))
 
                 val response = sendPostRequest("$serverUrl/mark_attendance", json)

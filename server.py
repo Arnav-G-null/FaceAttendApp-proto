@@ -191,45 +191,39 @@ def register_student():
 @app.post("/mark_attendance")
 def mark_attendance():
     data = request.get_json(silent=True) or {}
+    reg_no = str(data.get("reg_no", "")).strip()
     live_embedding = parse_embedding(data.get("embedding"))
 
+    if not reg_no:
+        return jsonify({"success": False, "message": "reg_no is required"}), 400
     if live_embedding is None:
         return jsonify({"success": False, "message": "No valid embedding provided"}), 400
 
-    if not store.student_db:
-        return jsonify({"success": False, "message": "No registered students"}), 404
+    if reg_no not in store.student_db:
+        return jsonify({"success": False, "message": "Registration number not found"}), 404
 
-    best_match_id: str | None = None
-    shortest_distance = float("inf")
+    stored_embedding = store.student_db[reg_no]
+    if len(stored_embedding) != len(live_embedding):
+        return jsonify({"success": False, "message": "Embedding dimension mismatch"}), 400
 
-    for reg_no, stored_embedding in store.student_db.items():
-        if len(stored_embedding) != len(live_embedding):
-            continue
+    distance = calculate_distance(live_embedding, stored_embedding)
 
-        dist = calculate_distance(live_embedding, stored_embedding)
-        if dist < shortest_distance:
-            shortest_distance = dist
-            best_match_id = reg_no
-
-    if best_match_id is None:
-        return jsonify({"success": False, "message": "No compatible embeddings found"}), 400
-
-    if shortest_distance < MATCH_THRESHOLD:
+    if distance < MATCH_THRESHOLD:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(ATTENDANCE_LOG, "a", encoding="utf-8") as file:
-            file.write(f"{best_match_id},{timestamp},PRESENT\n")
+            file.write(f"{reg_no},{timestamp},PRESENT\n")
 
-        print(f"Attendance marked: {best_match_id} (distance={shortest_distance:.4f})")
+        print(f"Attendance marked: {reg_no} (distance={distance:.4f})")
         return jsonify(
             {
                 "success": True,
-                "match_id": best_match_id,
-                "distance": shortest_distance,
+                "match_id": reg_no,
+                "distance": distance,
             }
         )
 
-    print(f"No match found. Closest={best_match_id} distance={shortest_distance:.4f}")
-    return jsonify({"success": False, "message": "Face not recognized"}), 401
+    print(f"No match for {reg_no} (distance={distance:.4f})")
+    return jsonify({"success": False, "message": "Face does not match this registration number"}), 401
 
 
 if __name__ == "__main__":
