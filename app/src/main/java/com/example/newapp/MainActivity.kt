@@ -20,6 +20,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
+private data class MainApiResponse(val statusCode: Int, val body: String)
+
 class MainActivity : ComponentActivity() {
 
     private var serverUrl = AppServerConfig.serverUrl
@@ -179,13 +181,16 @@ class MainActivity : ComponentActivity() {
             try {
                 val json = JSONObject().put("reg_no", regNo)
                 val response = sendPostRequest("$serverUrl/check_registration", json)
-                val respJson = JSONObject(response)
+                val respJson = JSONObject(response.body.ifBlank { "{}" })
 
                 runOnUiThread {
-                    if (respJson.getBoolean("exists")) {
+                    if (response.statusCode in 200..299 && respJson.optBoolean("exists", false)) {
                         Toast.makeText(this, "Registration Number already exists.", Toast.LENGTH_LONG).show()
-                    } else {
+                    } else if (response.statusCode in 200..299) {
                         startCameraActivity(regNo, isRegistration = true)
+                    } else {
+                        val message = respJson.optString("message", "Error checking registration")
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                     }
                 }
             } catch (e: Exception) {
@@ -197,19 +202,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun sendPostRequest(urlString: String, json: JSONObject): String {
+    private fun sendPostRequest(urlString: String, json: JSONObject): MainApiResponse {
         val url = URL(urlString)
         val conn = url.openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.setRequestProperty("Content-Type", "application/json")
         conn.doOutput = true
         conn.connectTimeout = 3000
+        conn.readTimeout = 5000
 
-        val writer = OutputStreamWriter(conn.outputStream)
-        writer.write(json.toString())
-        writer.flush()
+        OutputStreamWriter(conn.outputStream).use { writer ->
+            writer.write(json.toString())
+            writer.flush()
+        }
 
-        return conn.inputStream.bufferedReader().use { it.readText() }
+        val statusCode = conn.responseCode
+        val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+        return MainApiResponse(statusCode, body)
     }
 
     private fun updateServerStatus(isConnected: Boolean) {
