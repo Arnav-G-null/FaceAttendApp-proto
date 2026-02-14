@@ -20,7 +20,9 @@ ATTENDANCE_LOG = "attendance.csv"
 SERVICE_TYPE = "_faceattend._tcp.local."
 SERVICE_NAME = "FaceAttend Server"
 SERVER_PORT = int(os.getenv("PORT", "5000"))
-MATCH_THRESHOLD = float(os.getenv("MATCH_THRESHOLD", "1.0"))
+# CRITICAL FIX: Lowered threshold from 1.0 to 0.6 for FaceNet Euclidean distance
+# FaceNet distances: Same person = 0.4-0.8, Different person = 1.0+
+MATCH_THRESHOLD = float(os.getenv("MATCH_THRESHOLD", "0.6"))
 
 app = Flask(__name__)
 
@@ -70,6 +72,31 @@ def calculate_distance(emb1: List[float], emb2: List[float]) -> float:
         diff = emb1[i] - emb2[i]
         sum_diff += diff * diff
     return math.sqrt(sum_diff)
+
+
+def normalize_embedding(embedding: List[float]) -> List[float]:
+    """L2 normalization for better distance consistency."""
+    magnitude = math.sqrt(sum(x * x for x in embedding))
+    if magnitude < 1e-10:
+        return embedding
+    return [x / magnitude for x in embedding]
+
+
+def validate_embedding(embedding: List[float]) -> bool:
+    """Validate embedding quality (check for zeros or extreme values)."""
+    if not embedding or len(embedding) < 128:
+        return False
+    
+    # Check if too many zeros (indicates poor quality)
+    zero_count = sum(1 for x in embedding if abs(x) < 1e-6)
+    if zero_count > len(embedding) * 0.5:  # More than 50% zeros
+        return False
+    
+    # Check for extreme values
+    if any(abs(x) > 100 for x in embedding):
+        return False
+    
+    return True
 
 
 def parse_embedding(value: object) -> List[float] | None:
@@ -176,16 +203,23 @@ def register_student():
         return jsonify({"success": False, "message": "reg_no is required"}), 400
     if embedding is None:
         return jsonify({"success": False, "message": "Valid embedding is required"}), 400
+    
+    # Validate embedding quality
+    if not validate_embedding(embedding):
+        return jsonify({"success": False, "message": "Poor quality embedding. Please capture face again with better lighting and frontal angle."}), 400
+
+    # Normalize embedding for consistent distance calculation
+    normalized_embedding = normalize_embedding(embedding)
 
     try:
-        store.student_db[reg_no] = embedding
+        store.student_db[reg_no] = normalized_embedding
         store.save()
     except Exception as exc:
         print(f"Registration failed for {reg_no}: {exc}")
         return jsonify({"success": False, "message": "Failed to save embedding"}), 500
 
-    print(f"Registered student: {reg_no} (dim={len(embedding)})")
-    return jsonify({"success": True, "dimension": len(embedding)})
+    print(f"Registered student: {reg_no} (dim={len(normalized_embedding)})")
+    return jsonify({"success": True, "dimension": len(normalized_embedding)})
 
 
 @app.post("/mark_attendance")
@@ -199,21 +233,30 @@ def mark_attendance():
     if live_embedding is None:
         return jsonify({"success": False, "message": "No valid embedding provided"}), 400
 
+    # Validate embedding quality
+    if not validate_embedding(live_embedding):
+        return jsonify({"success": False, "message": "Poor quality face capture. Try again with better lighting."}), 400
+
     if reg_no not in store.student_db:
-        return jsonify({"success": False, "message": "Registration number not found"}), 404
+        return jsonify({"success": False, "message": "Registration number not found. Please register first."}), 404
 
     stored_embedding = store.student_db[reg_no]
     if len(stored_embedding) != len(live_embedding):
         return jsonify({"success": False, "message": "Embedding dimension mismatch"}), 400
 
-    distance = calculate_distance(live_embedding, stored_embedding)
+    # Normalize live embedding
+    normalized_live = normalize_embedding(live_embedding)
+    
+    distance = calculate_distance(normalized_live, stored_embedding)
+
+    print(f"Verification attempt for {reg_no}: distance={distance:.4f}, threshold={MATCH_THRESHOLD}")
 
     if distance < MATCH_THRESHOLD:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(ATTENDANCE_LOG, "a", encoding="utf-8") as file:
-            file.write(f"{reg_no},{timestamp},PRESENT\n")
+            file.write(f"{reg_no},{timestamp},PRESENT,{distance:.4f}\n")
 
-        print(f"Attendance marked: {reg_no} (distance={distance:.4f})")
+        print(f"✅ Attendance marked: {reg_no} (distance={distance:.4f})")
         return jsonify(
             {
                 "success": True,
@@ -222,11 +265,16 @@ def mark_attendance():
             }
         )
 
-    print(f"No match for {reg_no} (distance={distance:.4f})")
-    return jsonify({"success": False, "message": "Face does not match this registration number"}), 401
+    print(f"❌ Face mismatch for {reg_no} (distance={distance:.4f} >= threshold {MATCH_THRESHOLD})")
+    return jsonify({
+        "success": False, 
+        "message": f"Face does not match registration. Distance: {distance:.2f}",
+        "distance": distance
+    }), 401
 
 
 if __name__ == "__main__":
     start_mdns_background()
     print(f"Starting Flask WSGI server on 0.0.0.0:{SERVER_PORT}")
+    print(f"Match Threshold: {MATCH_THRESHOLD}")
     app.run(host="0.0.0.0", port=SERVER_PORT, debug=False, threaded=True)
