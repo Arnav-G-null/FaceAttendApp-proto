@@ -3,6 +3,8 @@ import numpy as np
 import sqlite3
 from datetime import datetime
 import logging
+from zeroconf import ServiceInfo, Zeroconf
+import socket
 
 app = Flask(__name__)
 
@@ -60,6 +62,18 @@ def cosine_similarity(embedding1, embedding2):
         return 0.0
     
     return float(dot_product / (norm1 * norm2))
+
+def get_local_ip():
+    """Get the local IP address of the machine"""
+    try:
+        # Create a socket to determine local IP
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        local_ip = s.getsockname()[0]
+        s.close()
+        return local_ip
+    except Exception:
+        return "127.0.0.1"
 
 # ============= API ENDPOINTS =============
 
@@ -434,4 +448,39 @@ if __name__ == '__main__':
     print("Server supports 512D FaceNet embeddings")
     print("Using Cosine Similarity for face matching")
     print("=" * 50)
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    
+    # Get local IP
+    local_ip = get_local_ip()
+    port = 5000
+    
+    print(f"\n🌐 Server IP: {local_ip}:{port}")
+    
+    # Setup mDNS/Zeroconf service discovery
+    zeroconf = Zeroconf()
+    
+    # Service info for mDNS broadcasting
+    service_type = "_faceattend._tcp.local."
+    service_name = "FaceAttend-Server._faceattend._tcp.local."
+    
+    service_info = ServiceInfo(
+        service_type,
+        service_name,
+        addresses=[socket.inet_aton(local_ip)],
+        port=port,
+        properties={b'path': b'/'},
+        server=f"{socket.gethostname()}.local."
+    )
+    
+    print(f"📡 Broadcasting mDNS service: {service_name}")
+    zeroconf.register_service(service_info)
+    print("✅ mDNS service registered successfully")
+    print(f"📱 Android app will auto-discover at: http://{local_ip}:{port}")
+    print("=" * 50)
+    
+    try:
+        app.run(host='0.0.0.0', port=port, debug=True, use_reloader=False)
+    finally:
+        print("\n🛑 Shutting down mDNS service...")
+        zeroconf.unregister_service(service_info)
+        zeroconf.close()
+        print("✅ Server stopped cleanly")

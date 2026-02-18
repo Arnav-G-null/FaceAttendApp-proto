@@ -53,8 +53,11 @@ class MainActivity : ComponentActivity() {
 
         nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
 
+        // Show discovering message
+        serverStatusText.text = "Discovering server..."
+        serverStatusText.setTextColor(ContextCompat.getColor(this, android.R.color.holo_orange_dark))
+
         discoverServerViaMdns()
-        checkServerStatus()
 
         btnAttendance.setOnClickListener {
             val regNo = etRegNo.text.toString().trim()
@@ -99,10 +102,15 @@ class MainActivity : ComponentActivity() {
                 serverUrl = "http://$host:${serviceInfo.port}"
                 AppServerConfig.serverUrl = serverUrl
                 resolvedServer = true
-                Log.i("mDNS", "Resolved server URL: $serverUrl")
+                Log.i("mDNS", "✅ Resolved server URL: $serverUrl")
 
-                // Reset Retrofit when server URL changes
-
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Server found at: $serverUrl",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
 
                 checkServerStatus()
             }
@@ -111,30 +119,45 @@ class MainActivity : ComponentActivity() {
         discoveryListener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {
                 discoveryStarted = true
-                Log.i("mDNS", "Discovery started for $regType")
+                Log.i("mDNS", "🔍 Discovery started for $regType")
             }
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                val sameType = serviceInfo.serviceType == AppServerConfig.SERVICE_TYPE
-                val sameName = serviceInfo.serviceName.contains(AppServerConfig.DISCOVERY_SERVICE_NAME)
-                if (sameType && sameName) {
-                    nsdManager.resolveService(serviceInfo, resolveListener)
+                Log.d("mDNS", "Service found: ${serviceInfo.serviceName}, type: ${serviceInfo.serviceType}")
+
+                // Check if this is our FaceAttend server
+                if (serviceInfo.serviceType.contains("_faceattend._tcp")) {
+                    Log.i("mDNS", "📡 FaceAttend service detected! Resolving...")
+                    try {
+                        nsdManager.resolveService(serviceInfo, resolveListener)
+                    } catch (e: Exception) {
+                        Log.e("mDNS", "Error resolving service", e)
+                    }
                 }
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                Log.w("mDNS", "Service lost: ${serviceInfo.serviceName}")
+                Log.w("mDNS", "⚠️ Service lost: ${serviceInfo.serviceName}")
                 resolvedServer = false
                 updateServerStatus(false)
             }
 
             override fun onDiscoveryStopped(serviceType: String) {
                 discoveryStarted = false
+                Log.i("mDNS", "Discovery stopped")
             }
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 discoveryStarted = false
-                Log.e("mDNS", "Start discovery failed: $errorCode")
+                Log.e("mDNS", "❌ Start discovery failed: $errorCode")
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Failed to discover server. Using default: $serverUrl",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    checkServerStatus()
+                }
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
@@ -142,11 +165,21 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        nsdManager.discoverServices(
-            AppServerConfig.SERVICE_TYPE,
-            NsdManager.PROTOCOL_DNS_SD,
-            discoveryListener
-        )
+        try {
+            nsdManager.discoverServices(
+                AppServerConfig.SERVICE_TYPE,
+                NsdManager.PROTOCOL_DNS_SD,
+                discoveryListener
+            )
+        } catch (e: Exception) {
+            Log.e("mDNS", "Failed to start discovery", e)
+            Toast.makeText(
+                this,
+                "mDNS discovery failed. Using default server.",
+                Toast.LENGTH_LONG
+            ).show()
+            checkServerStatus()
+        }
     }
 
     private fun stopMdnsDiscovery() {
@@ -163,19 +196,20 @@ class MainActivity : ComponentActivity() {
             try {
                 val url = URL("$serverUrl/ping")
                 val conn = url.openConnection() as HttpURLConnection
-                conn.connectTimeout = 3000
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
 
                 if (conn.responseCode == 200) {
                     updateServerStatus(true)
+                    Log.i("ServerStatus", "✅ Server online: $serverUrl")
                 } else {
                     updateServerStatus(false)
+                    Log.w("ServerStatus", "❌ Server returned: ${conn.responseCode}")
                 }
+                conn.disconnect()
             } catch (e: Exception) {
                 updateServerStatus(false)
-                if (!resolvedServer) {
-                    Log.w("ServerStatus", "mDNS not yet resolved; using default URL")
-                }
-                Log.e("ServerStatus", "Failed to connect", e)
+                Log.e("ServerStatus", "❌ Failed to connect to: $serverUrl", e)
             }
         }
     }
@@ -200,7 +234,7 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    Toast.makeText(this, "Error checking registration. Check server connection.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Error: ${e.message}. Check server connection.", Toast.LENGTH_LONG).show()
                 }
                 Log.e("CheckReg", "Failed to check registration", e)
             }
@@ -208,33 +242,41 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun sendPostRequest(urlString: String, json: JSONObject): MainApiResponse {
-        val url = URL(urlString)
-        val conn = url.openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.doOutput = true
-        conn.connectTimeout = 3000
-        conn.readTimeout = 5000
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL(urlString)
+            conn = url.openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.doOutput = true
+            conn.connectTimeout = 5000
+            conn.readTimeout = 8000
 
-        OutputStreamWriter(conn.outputStream).use { writer ->
-            writer.write(json.toString())
-            writer.flush()
+            OutputStreamWriter(conn.outputStream).use { writer ->
+                writer.write(json.toString())
+                writer.flush()
+            }
+
+            val statusCode = conn.responseCode
+            val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+            return MainApiResponse(statusCode, body)
+        } catch (e: Exception) {
+            Log.e("HTTP", "POST request failed", e)
+            throw e
+        } finally {
+            conn?.disconnect()
         }
-
-        val statusCode = conn.responseCode
-        val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
-        val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
-        return MainApiResponse(statusCode, body)
     }
 
     private fun updateServerStatus(isConnected: Boolean) {
         runOnUiThread {
             if (isConnected) {
-                serverStatusText.text = "Server Connected"
+                serverStatusText.text = "Server Connected ✓\n$serverUrl"
                 serverStatusText.setTextColor(ContextCompat.getColor(this, R.color.colorConnected))
                 serverStatusIcon.setImageResource(R.drawable.ic_server_connected)
             } else {
-                serverStatusText.text = "Server Disconnected"
+                serverStatusText.text = "Server Disconnected\n$serverUrl"
                 serverStatusText.setTextColor(ContextCompat.getColor(this, R.color.colorDisconnected))
                 serverStatusIcon.setImageResource(R.drawable.ic_server_disconnected)
             }
