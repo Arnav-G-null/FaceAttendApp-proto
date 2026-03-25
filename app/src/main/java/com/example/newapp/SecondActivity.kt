@@ -12,26 +12,31 @@ import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.example.newapp.data.repository.AttendanceRepository
+import com.example.newapp.domain.detection.MLKitDetector
+import com.example.newapp.domain.embeddings.EmbeddingComparator
+import com.example.newapp.domain.embeddings.FaceNetImproved
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
-import org.json.JSONObject
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.concurrent.Executors
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+private data class SecondApiResponse(val statusCode: Int, val body: String)
 
 private data class SecondApiResponse(val statusCode: Int, val body: String)
 
 class SecondActivity : ComponentActivity() {
 
     private lateinit var serverUrl: String
-
     private lateinit var previewView: PreviewView
     private lateinit var faceOverlay: FaceOverlay
     private lateinit var faceDetector: FaceDetector
-    private lateinit var faceNet: FaceNet
+    private lateinit var faceNetImproved: FaceNetImproved
+    private lateinit var mlKitDetector: MLKitDetector
+    private lateinit var repository: AttendanceRepository
 
     private var isRegistrationMode = false
     private var currentRegNo = "Unknown"
@@ -43,6 +48,10 @@ class SecondActivity : ComponentActivity() {
     // Thresholds
     private val EYE_CLOSED_THRESHOLD = 0.4f
     private val EYE_OPEN_THRESHOLD = 0.7f
+    private val MIN_FACE_SIZE = 0.15f
+    private val MAX_HEAD_ROTATION_Y = 15f
+    private val MAX_HEAD_ROTATION_Z = 15f
+    private val SIMILARITY_THRESHOLD = 0.65f // Cosine similarity threshold
 
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
@@ -53,25 +62,38 @@ class SecondActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_second)
 
-        // Get Data from MainActivity
+        // Initialize
         currentRegNo = intent.getStringExtra("USER_NAME") ?: "Unknown"
         isRegistrationMode = intent.getBooleanExtra("IS_REGISTER_MODE", false)
         serverUrl = intent.getStringExtra("SERVER_URL") ?: AppServerConfig.serverUrl
 
+        // Initialize new components
+        faceNetImproved = FaceNetImproved(this)
+        mlKitDetector = MLKitDetector(this)
+        repository = AttendanceRepository()
+
         // Show Mode Toast
         if (isRegistrationMode) {
-            Toast.makeText(this, "®️ REGISTERING: $currentRegNo\nBlink to Save", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                "®️ REGISTERING: $currentRegNo\nBlink to Save\nFace camera directly!",
+                Toast.LENGTH_LONG
+            ).show()
         } else {
-            Toast.makeText(this, "✅ MARKING ATTENDANCE\nBlink to Verify", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                "✅ MARKING ATTENDANCE\nBlink to Verify\nFace camera directly!",
+                Toast.LENGTH_LONG
+            ).show()
         }
 
         previewView = findViewById(R.id.previewView)
         faceOverlay = findViewById(R.id.faceOverlay)
-        faceNet = FaceNet(this)
 
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .build()
         faceDetector = FaceDetection.getClient(options)
 
@@ -102,7 +124,12 @@ class SecondActivity : ComponentActivity() {
 
             try {
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, preview, analysis)
+                cameraProvider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_FRONT_CAMERA,
+                    preview,
+                    analysis
+                )
             } catch (e: Exception) {
                 Log.e("Camera", "Binding failed", e)
             }
@@ -110,7 +137,12 @@ class SecondActivity : ComponentActivity() {
     }
 
     private fun processImage(imageProxy: ImageProxy) {
-        val bitmap = try { imageProxy.toBitmap() } catch (e: Exception) { imageProxy.close(); return }
+        val bitmap = try {
+            imageProxy.toBitmap()
+        } catch (e: Exception) {
+            imageProxy.close()
+            return
+        }
         val rotation = imageProxy.imageInfo.rotationDegrees
         val inputImage = InputImage.fromBitmap(bitmap, rotation)
 
@@ -122,6 +154,19 @@ class SecondActivity : ComponentActivity() {
             .addOnSuccessListener { faces ->
                 if (faces.isNotEmpty()) {
                     val face = faces[0]
+
+                    // Check face quality
+                    val qualityCheck = checkFaceQuality(face, viewWidth, viewHeight)
+
+                    if (!qualityCheck.first) {
+                        faceOverlay.setFace(RectF(face.boundingBox), viewWidth, viewHeight, false)
+                        if (!isProcessing && !blinkDetected) {
+                            Log.w("FaceQuality", qualityCheck.second)
+                        }
+                        imageProxy.close()
+                        return@addOnSuccessListener
+                    }
+
                     faceOverlay.setFace(RectF(face.boundingBox), viewWidth, viewHeight, true)
 
                     val left = face.leftEyeOpenProbability
@@ -137,15 +182,32 @@ class SecondActivity : ComponentActivity() {
 
                             try {
                                 val faceBitmap = cropFace(bitmap, face.boundingBox)
-                                val embedding = faceNet.getEmbedding(faceBitmap)
 
-                                // LOGIC SPLIT BASED ON MODE
-                                if (isRegistrationMode) {
-                                    registerUser(embedding)
-                                } else {
-                                    verifyUser(embedding)
+                                // Use improved FaceNet-512
+                                lifecycleScope.launch {
+                                    try {
+                                        val embedding = faceNetImproved.getFaceEmbedding(faceBitmap)
+                                        Log.d("SecondActivity", "Generated 512D embedding")
+
+                                        if (isRegistrationMode) {
+                                            registerUserImproved(embedding)
+                                        } else {
+                                            verifyUserImproved(embedding)
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.e("Processing", "Failed to process face", e)
+                                        runOnUiThread {
+                                            Toast.makeText(
+                                                this@SecondActivity,
+                                                "Error processing face: ${e.message}",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                        resetLogic()
+                                    }
                                 }
                             } catch (e: Exception) {
+                                Log.e("Processing", "Failed to process face", e)
                                 isProcessing = false
                                 blinkDetected = false
                             }
@@ -158,16 +220,64 @@ class SecondActivity : ComponentActivity() {
             .addOnCompleteListener { imageProxy.close() }
     }
 
-    // --- NETWORKING ---
+    private fun checkFaceQuality(
+        face: com.google.mlkit.vision.face.Face,
+        frameWidth: Int,
+        frameHeight: Int
+    ): Pair<Boolean, String> {
+        // Check face size
+        val faceArea = face.boundingBox.width() * face.boundingBox.height()
+        val frameArea = frameWidth * frameHeight
+        val faceRatio = faceArea.toFloat() / frameArea.toFloat()
 
-    private fun registerUser(embedding: FloatArray) {
-        runOnUiThread { Toast.makeText(this, "Saving Registration...", Toast.LENGTH_SHORT).show() }
-        val executor = Executors.newSingleThreadExecutor()
-        executor.execute {
+        if (faceRatio < MIN_FACE_SIZE) {
+            return Pair(false, "⚠️ Move closer to camera (face too small)")
+        }
+
+        // Check head pose
+        val headYaw = face.headEulerAngleY
+        val headRoll = face.headEulerAngleZ
+
+        if (abs(headYaw) > MAX_HEAD_ROTATION_Y) {
+            return Pair(
+                false,
+                "⚠️ Face camera directly (head turned ${if (headYaw > 0) "right" else "left"})"
+            )
+        }
+
+        if (abs(headRoll) > MAX_HEAD_ROTATION_Z) {
+            return Pair(
+                false,
+                "⚠️ Keep head straight (tilted ${if (headRoll > 0) "right" else "left"})"
+            )
+        }
+
+        // Check if face is within frame
+        val box = face.boundingBox
+        val margin = 20
+        if (box.left < margin || box.top < margin ||
+            box.right > frameWidth - margin || box.bottom > frameHeight - margin
+        ) {
+            return Pair(false, "⚠️ Center face in frame (too close to edge)")
+        }
+
+        return Pair(true, "✓ Good quality")
+    }
+
+    // IMPROVED REGISTRATION using new system
+    // IMPROVED REGISTRATION using new system
+    private fun registerUserImproved(embedding: FloatArray) {
+        runOnUiThread {
+            Toast.makeText(this, "Saving Registration...", Toast.LENGTH_SHORT).show()
+        }
+
+        lifecycleScope.launch {
             try {
-                val json = JSONObject()
-                json.put("reg_no", currentRegNo)
-                json.put("embedding", org.json.JSONArray(embedding))
+                val result = repository.registerUser(
+                    registrationNumber = currentRegNo,
+                    name = currentRegNo,
+                    embedding = embedding
+                )
 
                 val response = sendPostRequest("$serverUrl/register", json)
                 val respJson = JSONObject(response.body.ifBlank { "{}" })
@@ -183,9 +293,13 @@ class SecondActivity : ComponentActivity() {
                     }
                 }
             } catch (e: Exception) {
-                Log.e("API", "Registration Failed", e)
+                Log.e("SecondActivity", "Registration Failed", e)
                 runOnUiThread {
-                    Toast.makeText(this, "Registration Failed: Check Server", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this@SecondActivity,
+                        "❌ Registration Failed: ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
                     resetLogic()
                 }
             }
@@ -212,12 +326,15 @@ class SecondActivity : ComponentActivity() {
                         val message = respJson.optString("message", "Face Not Recognized")
                         Toast.makeText(this, "❌ $message", Toast.LENGTH_LONG).show()
                     }
-                    resetLogic()
                 }
             } catch (e: Exception) {
-                Log.e("API", "Verification Failed", e)
+                Log.e("SecondActivity", "Verification Failed", e)
                 runOnUiThread {
-                    Toast.makeText(this, "Connection Error", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        this@SecondActivity,
+                        "❌ Connection Error: ${e.message}",
+                        Toast.LENGTH_SHORT
+                    ).show()
                     resetLogic()
                 }
             }
@@ -245,11 +362,9 @@ class SecondActivity : ComponentActivity() {
     }
 
     private fun resetLogic() {
-        runOnUiThread {
-            blinkDetected = false
-            eyesWereOpen = true
-            isProcessing = false
-        }
+        blinkDetected = false
+        eyesWereOpen = true
+        isProcessing = false
     }
 
     private fun cropFace(fullBitmap: Bitmap, box: Rect): Bitmap {
@@ -260,5 +375,11 @@ class SecondActivity : ComponentActivity() {
         val w = (right - left).coerceAtLeast(1)
         val h = (bottom - top).coerceAtLeast(1)
         return Bitmap.createBitmap(fullBitmap, left, top, w, h)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        faceNetImproved.close()
+        mlKitDetector.close()
     }
 }
