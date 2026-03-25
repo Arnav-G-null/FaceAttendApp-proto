@@ -30,6 +30,8 @@ The server runs on Flask (WSGI) and advertises itself over mDNS for easier app-s
 ### Primary Design Goals
 - Keep attendance local and simple.
 - Avoid cloud dependency.
+- Enforce **physical classroom presence** using hotspot/LAN range limits.
+- Reduce proxy attendance by requiring both in-range connectivity and face match.
 - Prevent marking attendance for the wrong student by enforcing reg-number-specific matching.
 - Make setup practical for labs/classrooms.
 
@@ -50,6 +52,11 @@ The server runs on Flask (WSGI) and advertises itself over mDNS for easier app-s
 3. App posts `{reg_no, embedding}` to `/mark_attendance`.
 4. Server compares **only** with stored embedding of that `reg_no`.
 5. On success, server appends row to `attendance.csv`.
+
+### Proximity Control Model (Anti-Proxy)
+- Attendance APIs are reachable only from the classroom hotspot/LAN.
+- Students outside hotspot range cannot reliably connect, so they cannot submit attendance remotely.
+- This network-level boundary is intentional and should be preserved in deployment.
 
 ---
 
@@ -179,6 +186,8 @@ Failure examples:
 - Host server on teacher laptop/mini PC.
 - Use reliable dedicated router or stable campus WiFi.
 - Keep power/network stable during attendance window.
+- Prefer a teacher-controlled hotspot/router scoped to classroom area to enforce proximity policy.
+- Avoid internet exposure (no public tunneling/port-forwarding) if anti-proxy is required.
 
 ## Tunable parameters
 - `MATCH_THRESHOLD` controls strictness.
@@ -198,6 +207,11 @@ MATCH_THRESHOLD=0.85 python server.py
 - Verify same network.
 - Check firewall for port 5000.
 - Try opening `http://<server-ip>:5000/ping` manually.
+
+## Proxy attendance concern
+- Confirm students are using the classroom hotspot/LAN only.
+- Ensure server is not reachable from external/public network.
+- Keep hotspot physically near classroom to enforce practical range boundary.
 
 ## Registration works, attendance fails
 - Ensure entered reg number is exact.

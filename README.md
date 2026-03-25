@@ -11,6 +11,8 @@ FaceAttendApp-proto is a classroom attendance system where:
 The app discovers the server using mDNS (`_faceattend._tcp`) so students and teachers do not need to type IP addresses manually.
 
 ## ✨ Current Features
+- ✅ **Classroom-range attendance boundary via hotspot/LAN** (only devices connected in-range can reach server)
+- ✅ **Anti-proxy by proximity**: students outside classroom hotspot range cannot submit attendance
 - ✅ Registration-number-based attendance verification (no cross-student nearest-neighbor marking)
 - ✅ Local JSON embedding store (`student_embeddings.json`)
 - ✅ Attendance log export in CSV (`attendance.csv`)
@@ -64,6 +66,12 @@ Expected startup output includes:
 4. App sends `{ reg_no, embedding }` to `/mark_attendance`.
 
 Attendance is marked only if the face matches that specific registration number.
+
+### 🔒 Classroom-Only Attendance Enforcement (Important)
+- The system is designed to run on a **teacher-controlled hotspot/local network**.
+- Only phones physically inside hotspot coverage can connect to the server and call attendance APIs.
+- This creates a practical classroom boundary and helps block remote/proxy attempts from outside range.
+- Combined with face verification, this gives two-layer control: **network proximity + identity check**.
 
 ## 🔌 Backend API (Current)
 
@@ -127,6 +135,11 @@ MATCH_THRESHOLD=0.85 PORT=5000 python server.py
 ### Wrong face marked issue
 - Current implementation is strict by `reg_no`.
 - If mismatch still occurs, re-register that student in good lighting.
+
+### Proxy attempts from outside classroom
+- Ensure server is exposed only on teacher hotspot/classroom LAN (not public internet).
+- Do not port-forward attendance server to WAN.
+- Students must be connected to the in-class network to mark attendance.
 
 ### Android build fails in headless environment
 - Set Android SDK in `local.properties` or `ANDROID_HOME`.

@@ -242,31 +242,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun sendPostRequest(urlString: String, json: JSONObject): MainApiResponse {
-        var conn: HttpURLConnection? = null
-        try {
-            val url = URL(urlString)
-            conn = url.openConnection() as HttpURLConnection
-            conn.requestMethod = "POST"
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.doOutput = true
-            conn.connectTimeout = 5000
-            conn.readTimeout = 8000
+        val url = URL(urlString)
+        val conn = url.openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.doOutput = true
+        conn.connectTimeout = 3000
+        conn.readTimeout = 5000
 
-            OutputStreamWriter(conn.outputStream).use { writer ->
-                writer.write(json.toString())
-                writer.flush()
-            }
-
-            val statusCode = conn.responseCode
-            val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
-            return MainApiResponse(statusCode, body)
-        } catch (e: Exception) {
-            Log.e("HTTP", "POST request failed", e)
-            throw e
-        } finally {
-            conn?.disconnect()
+        OutputStreamWriter(conn.outputStream).use { writer ->
+            writer.write(json.toString())
+            writer.flush()
         }
+
+        val statusCode = conn.responseCode
+        val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+        return MainApiResponse(statusCode, body)
     }
 
     private fun updateServerStatus(isConnected: Boolean) {

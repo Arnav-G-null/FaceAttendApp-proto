@@ -26,6 +26,8 @@ import kotlin.math.abs
 
 private data class SecondApiResponse(val statusCode: Int, val body: String)
 
+private data class SecondApiResponse(val statusCode: Int, val body: String)
+
 class SecondActivity : ComponentActivity() {
 
     private lateinit var serverUrl: String
