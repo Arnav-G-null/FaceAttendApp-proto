@@ -7,6 +7,7 @@ import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.sqrt
 
 class FaceNet(context: Context) {
 
@@ -51,7 +52,34 @@ class FaceNet(context: Context) {
         val outputFloats = FloatArray(floatCount)
         outputBuffer.asFloatBuffer().get(outputFloats)
 
-        return outputFloats
+        // L2 Normalization for consistent distance calculation
+        val normalized = l2Normalize(outputFloats)
+        
+        Log.d("FaceNet", "Embedding extracted: dim=${normalized.size}, first 5 values: ${normalized.take(5)}")
+        
+        return normalized
+    }
+
+    /**
+     * L2 Normalization: Scales the embedding vector to unit length
+     * This makes Euclidean distance equivalent to cosine distance
+     * and ensures consistent distance calculations
+     */
+    private fun l2Normalize(embedding: FloatArray): FloatArray {
+        var sumSquares = 0.0f
+        for (value in embedding) {
+            sumSquares += value * value
+        }
+        
+        val magnitude = sqrt(sumSquares)
+        
+        // Avoid division by zero
+        if (magnitude < 1e-10f) {
+            Log.w("FaceNet", "Embedding magnitude too small: $magnitude")
+            return embedding
+        }
+        
+        return FloatArray(embedding.size) { i -> embedding[i] / magnitude }
     }
 
     private fun preprocess(bitmap: Bitmap): ByteBuffer {
@@ -62,7 +90,7 @@ class FaceNet(context: Context) {
         for (y in 0 until inputImageSize) {
             for (x in 0 until inputImageSize) {
                 val pixel = resized.getPixel(x, y)
-                // Normalize pixel values to [-1, 1]
+                // Normalize pixel values to [-1, 1] (standard FaceNet preprocessing)
                 buffer.putFloat(((pixel shr 16 and 0xFF) - 128f) / 128f)
                 buffer.putFloat(((pixel shr 8 and 0xFF) - 128f) / 128f)
                 buffer.putFloat(((pixel and 0xFF) - 128f) / 128f)
