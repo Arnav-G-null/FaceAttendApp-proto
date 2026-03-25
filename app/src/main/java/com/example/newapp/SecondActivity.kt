@@ -22,6 +22,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
+private data class SecondApiResponse(val statusCode: Int, val body: String)
+
 class SecondActivity : ComponentActivity() {
 
     private lateinit var serverUrl: String
@@ -168,9 +170,17 @@ class SecondActivity : ComponentActivity() {
                 json.put("embedding", org.json.JSONArray(embedding))
 
                 val response = sendPostRequest("$serverUrl/register", json)
+                val respJson = JSONObject(response.body.ifBlank { "{}" })
+
                 runOnUiThread {
-                    Toast.makeText(this, "✅ Registered Successfully!", Toast.LENGTH_LONG).show()
-                    finish() // Close screen after success
+                    if (response.statusCode in 200..299 && respJson.optBoolean("success", false)) {
+                        Toast.makeText(this, "✅ Registered Successfully!", Toast.LENGTH_LONG).show()
+                        finish() // Close screen after success
+                    } else {
+                        val message = respJson.optString("message", "Registration failed")
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                        resetLogic()
+                    }
                 }
             } catch (e: Exception) {
                 Log.e("API", "Registration Failed", e)
@@ -188,17 +198,19 @@ class SecondActivity : ComponentActivity() {
         executor.execute {
             try {
                 val json = JSONObject()
+                json.put("reg_no", currentRegNo)
                 json.put("embedding", org.json.JSONArray(embedding))
 
                 val response = sendPostRequest("$serverUrl/mark_attendance", json)
-                val respJson = JSONObject(response)
+                val respJson = JSONObject(response.body.ifBlank { "{}" })
 
                 runOnUiThread {
-                    if (respJson.getBoolean("success")) {
-                        val name = respJson.getString("match_id")
+                    if (response.statusCode in 200..299 && respJson.optBoolean("success", false)) {
+                        val name = respJson.optString("match_id", "Unknown")
                         Toast.makeText(this, "🎉 ATTENDANCE MARKED: $name", Toast.LENGTH_LONG).show()
                     } else {
-                        Toast.makeText(this, "❌ Face Not Recognized", Toast.LENGTH_LONG).show()
+                        val message = respJson.optString("message", "Face Not Recognized")
+                        Toast.makeText(this, "❌ $message", Toast.LENGTH_LONG).show()
                     }
                     resetLogic()
                 }
@@ -212,19 +224,24 @@ class SecondActivity : ComponentActivity() {
         }
     }
 
-    private fun sendPostRequest(urlString: String, json: JSONObject): String {
+    private fun sendPostRequest(urlString: String, json: JSONObject): SecondApiResponse {
         val url = URL(urlString)
         val conn = url.openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.setRequestProperty("Content-Type", "application/json")
         conn.doOutput = true
         conn.connectTimeout = 3000
+        conn.readTimeout = 5000
 
-        val writer = OutputStreamWriter(conn.outputStream)
-        writer.write(json.toString())
-        writer.flush()
+        OutputStreamWriter(conn.outputStream).use { writer ->
+            writer.write(json.toString())
+            writer.flush()
+        }
 
-        return conn.inputStream.bufferedReader().use { it.readText() }
+        val statusCode = conn.responseCode
+        val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+        return SecondApiResponse(statusCode, body)
     }
 
     private fun resetLogic() {
