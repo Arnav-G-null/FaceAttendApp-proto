@@ -1,2 +1,2 @@
-flask
-zeroconf
+flask==3.1.0
+zeroconf==0.136.2

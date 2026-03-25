@@ -1,70 +1,95 @@
-from flask import Flask, request, jsonify
-import numpy as np
-import sqlite3
-from datetime import datetime
-import logging
+from __future__ import annotations
+
+import atexit
+import datetime
+import json
+import math
+import os
+import socket
+import threading
+from contextlib import suppress
+from typing import Dict, List
+
+from flask import Flask, jsonify, request
 from zeroconf import ServiceInfo, Zeroconf
 import socket
 
+# CONFIG
+DATABASE_FILE = "student_embeddings.json"
+ATTENDANCE_LOG = "attendance.csv"
+SERVICE_TYPE = "_faceattend._tcp.local."
+SERVICE_NAME = "FaceAttend Server"
+SERVER_PORT = int(os.getenv("PORT", "5000"))
+MATCH_THRESHOLD = float(os.getenv("MATCH_THRESHOLD", "1.0"))
+
 app = Flask(__name__)
 
-# Setup logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
-# Database setup
-def init_db():
-    conn = sqlite3.connect('attendance.db')
-    c = conn.cursor()
-    
-    # Users table - stores face embeddings
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS users (
-            reg_number TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            embedding BLOB NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-    
-    # Attendance table
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS attendance (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            reg_number TEXT NOT NULL,
-            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            similarity REAL,
-            marked BOOLEAN DEFAULT 1,
-            FOREIGN KEY (reg_number) REFERENCES users(reg_number)
-        )
-    ''')
-    
-    conn.commit()
-    conn.close()
-    logger.info("Database initialized successfully")
+class EmbeddingStore:
+    """Load and persist student embeddings in local JSON storage."""
 
-init_db()
+    def __init__(self, db_file: str) -> None:
+        self.db_file = db_file
+        self.student_db: Dict[str, List[float]] = {}
+        self._lock = threading.Lock()
+        self._load()
 
-# Helper function: Calculate cosine similarity
-def cosine_similarity(embedding1, embedding2):
-    """
-    Calculate cosine similarity between two embeddings
-    Returns value between -1 and 1, where 1 means identical
-    """
-    embedding1 = np.array(embedding1, dtype=np.float32)
-    embedding2 = np.array(embedding2, dtype=np.float32)
-    
-    dot_product = np.dot(embedding1, embedding2)
-    norm1 = np.linalg.norm(embedding1)
-    norm2 = np.linalg.norm(embedding2)
-    
-    if norm1 == 0 or norm2 == 0:
-        return 0.0
-    
-    return float(dot_product / (norm1 * norm2))
+    def _load(self) -> None:
+        if not os.path.exists(self.db_file):
+            self.student_db = {}
+            return
 
-def get_local_ip():
-    """Get the local IP address of the machine"""
+        try:
+            with open(self.db_file, "r", encoding="utf-8") as file:
+                raw = json.load(file)
+            self.student_db = {
+                str(reg): [float(v) for v in embedding]
+                for reg, embedding in raw.items()
+                if isinstance(embedding, list) and embedding
+            }
+        except Exception as exc:
+            print(f"Failed loading {self.db_file}: {exc}")
+            self.student_db = {}
+
+    def save(self) -> None:
+        with self._lock:
+            with open(self.db_file, "w", encoding="utf-8") as file:
+                json.dump(self.student_db, file)
+
+
+store = EmbeddingStore(DATABASE_FILE)
+zeroconf: Zeroconf | None = None
+service_info: ServiceInfo | None = None
+mdns_thread: threading.Thread | None = None
+
+
+def calculate_distance(emb1: List[float], emb2: List[float]) -> float:
+    """Euclidean distance between two vectors with equal dimensionality."""
+    sum_diff = 0.0
+    for i in range(len(emb1)):
+        diff = emb1[i] - emb2[i]
+        sum_diff += diff * diff
+    return math.sqrt(sum_diff)
+
+
+def parse_embedding(value: object) -> List[float] | None:
+    if not isinstance(value, list) or not value:
+        return None
+
+    try:
+        parsed = [float(v) for v in value]
+    except (TypeError, ValueError):
+        return None
+
+    for v in parsed:
+        if not math.isfinite(v):
+            return None
+
+    return parsed
+
+
+def get_local_ipv4() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         # Create a socket to determine local IP
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -77,10 +102,8 @@ def get_local_ip():
 
 # ============= API ENDPOINTS =============
 
-@app.route('/ping', methods=['GET'])
-def ping():
-    """Health check endpoint"""
-    return jsonify({"status": "ok", "message": "Server is running"}), 200
+    ip = get_local_ipv4()
+    instance_name = f"{SERVICE_NAME}.{SERVICE_TYPE}"
 
 @app.route('/check_registration', methods=['POST'])
 def check_registration():
@@ -463,12 +486,12 @@ if __name__ == '__main__':
     service_name = "FaceAttend-Server._faceattend._tcp.local."
     
     service_info = ServiceInfo(
-        service_type,
-        service_name,
-        addresses=[socket.inet_aton(local_ip)],
-        port=port,
-        properties={b'path': b'/'},
-        server=f"{socket.gethostname()}.local."
+        type_=SERVICE_TYPE,
+        name=instance_name,
+        addresses=[socket.inet_aton(ip)],
+        port=SERVER_PORT,
+        properties={"path": "/"},
+        server=f"{socket.gethostname()}.local.",
     )
     
     print(f"📡 Broadcasting mDNS service: {service_name}")
@@ -478,9 +501,113 @@ if __name__ == '__main__':
     print("=" * 50)
     
     try:
-        app.run(host='0.0.0.0', port=port, debug=True, use_reloader=False)
-    finally:
-        print("\n🛑 Shutting down mDNS service...")
-        zeroconf.unregister_service(service_info)
-        zeroconf.close()
-        print("✅ Server stopped cleanly")
+        register_mdns()
+    except Exception as exc:
+        print(f"mDNS registration skipped: {exc}")
+
+
+def unregister_mdns() -> None:
+    global zeroconf, service_info
+    if zeroconf and service_info:
+        with suppress(Exception):
+            zeroconf.unregister_service(service_info)
+        with suppress(Exception):
+            zeroconf.close()
+    zeroconf = None
+    service_info = None
+
+
+def start_mdns_background() -> None:
+    global mdns_thread
+    if mdns_thread and mdns_thread.is_alive():
+        return
+    mdns_thread = threading.Thread(target=register_mdns_safe, daemon=True)
+    mdns_thread.start()
+
+
+atexit.register(unregister_mdns)
+
+
+@app.get("/ping")
+def ping():
+    return jsonify({"status": "PONG"})
+
+
+@app.get("/")
+def root():
+    return jsonify({"status": "FaceAttend server running"})
+
+
+@app.post("/check_registration")
+def check_registration():
+    data = request.get_json(silent=True) or {}
+    reg_no = str(data.get("reg_no", "")).strip()
+    if not reg_no:
+        return jsonify({"exists": False, "message": "reg_no is required"}), 400
+    return jsonify({"exists": reg_no in store.student_db})
+
+
+@app.post("/register")
+def register_student():
+    data = request.get_json(silent=True) or {}
+    reg_no = str(data.get("reg_no", "")).strip()
+    embedding = parse_embedding(data.get("embedding"))
+
+    if not reg_no:
+        return jsonify({"success": False, "message": "reg_no is required"}), 400
+    if embedding is None:
+        return jsonify({"success": False, "message": "Valid embedding is required"}), 400
+
+    try:
+        store.student_db[reg_no] = embedding
+        store.save()
+    except Exception as exc:
+        print(f"Registration failed for {reg_no}: {exc}")
+        return jsonify({"success": False, "message": "Failed to save embedding"}), 500
+
+    print(f"Registered student: {reg_no} (dim={len(embedding)})")
+    return jsonify({"success": True, "dimension": len(embedding)})
+
+
+@app.post("/mark_attendance")
+def mark_attendance():
+    data = request.get_json(silent=True) or {}
+    reg_no = str(data.get("reg_no", "")).strip()
+    live_embedding = parse_embedding(data.get("embedding"))
+
+    if not reg_no:
+        return jsonify({"success": False, "message": "reg_no is required"}), 400
+    if live_embedding is None:
+        return jsonify({"success": False, "message": "No valid embedding provided"}), 400
+
+    if reg_no not in store.student_db:
+        return jsonify({"success": False, "message": "Registration number not found"}), 404
+
+    stored_embedding = store.student_db[reg_no]
+    if len(stored_embedding) != len(live_embedding):
+        return jsonify({"success": False, "message": "Embedding dimension mismatch"}), 400
+
+    distance = calculate_distance(live_embedding, stored_embedding)
+
+    if distance < MATCH_THRESHOLD:
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(ATTENDANCE_LOG, "a", encoding="utf-8") as file:
+            file.write(f"{reg_no},{timestamp},PRESENT\n")
+
+        print(f"Attendance marked: {reg_no} (distance={distance:.4f})")
+        return jsonify(
+            {
+                "success": True,
+                "match_id": reg_no,
+                "distance": distance,
+            }
+        )
+
+    print(f"No match for {reg_no} (distance={distance:.4f})")
+    return jsonify({"success": False, "message": "Face does not match this registration number"}), 401
+
+
+if __name__ == "__main__":
+    start_mdns_background()
+    print(f"Starting Flask WSGI server on 0.0.0.0:{SERVER_PORT}")
+    app.run(host="0.0.0.0", port=SERVER_PORT, debug=False, threaded=True)

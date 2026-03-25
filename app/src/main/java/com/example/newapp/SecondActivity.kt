@@ -24,6 +24,8 @@ import com.google.mlkit.vision.face.FaceDetectorOptions
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
+private data class SecondApiResponse(val statusCode: Int, val body: String)
+
 class SecondActivity : ComponentActivity() {
 
     private lateinit var serverUrl: String
@@ -275,20 +277,16 @@ class SecondActivity : ComponentActivity() {
                     embedding = embedding
                 )
 
+                val response = sendPostRequest("$serverUrl/register", json)
+                val respJson = JSONObject(response.body.ifBlank { "{}" })
+
                 runOnUiThread {
-                    if (result.success) {
-                        Toast.makeText(
-                            this@SecondActivity,
-                            "✅ ${result.message}",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        finish()
+                    if (response.statusCode in 200..299 && respJson.optBoolean("success", false)) {
+                        Toast.makeText(this, "✅ Registered Successfully!", Toast.LENGTH_LONG).show()
+                        finish() // Close screen after success
                     } else {
-                        Toast.makeText(
-                            this@SecondActivity,
-                            "❌ ${result.message}",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        val message = respJson.optString("message", "Registration failed")
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                         resetLogic()
                     }
                 }
@@ -306,71 +304,25 @@ class SecondActivity : ComponentActivity() {
         }
     }
 
-
-    // IMPROVED VERIFICATION using cosine similarity
-    // IMPROVED VERIFICATION using cosine similarity
-    private fun verifyUserImproved(embedding: FloatArray) {
-        runOnUiThread {
-            Toast.makeText(this, "Verifying Identity...", Toast.LENGTH_SHORT).show()
-        }
-
-        lifecycleScope.launch {
+    private fun verifyUser(embedding: FloatArray) {
+        runOnUiThread { Toast.makeText(this, "Verifying Identity...", Toast.LENGTH_SHORT).show() }
+        val executor = Executors.newSingleThreadExecutor()
+        executor.execute {
             try {
-                // Get stored embedding from server
-                val embeddingResult = repository.getEmbeddings(currentRegNo)
+                val json = JSONObject()
+                json.put("reg_no", currentRegNo)
+                json.put("embedding", org.json.JSONArray(embedding))
 
-                if (!embeddingResult.success) {
-                    runOnUiThread {
-                        Toast.makeText(
-                            this@SecondActivity,
-                            "❌ Registration number not found",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        resetLogic()
-                    }
-                    return@launch
-                }
+                val response = sendPostRequest("$serverUrl/mark_attendance", json)
+                val respJson = JSONObject(response.body.ifBlank { "{}" })
 
-                val storedEmbedding = embeddingResult.embedding
-
-                // Calculate cosine similarity
-                val similarity = EmbeddingComparator.cosineSimilarity(embedding, storedEmbedding)
-                Log.d("Verification", "Similarity: $similarity, Threshold: $SIMILARITY_THRESHOLD")
-
-                if (similarity >= SIMILARITY_THRESHOLD) {
-                    // Mark attendance
-                    val attendanceResult = repository.markAttendance(
-                        registrationNumber = currentRegNo,
-                        similarity = similarity
-                    )
-
-                    runOnUiThread {
-                        if (attendanceResult.success) {
-                            val percentage = (similarity * 100).toInt()
-                            Toast.makeText(
-                                this@SecondActivity,
-                                "🎉 ATTENDANCE MARKED!\nName: ${embeddingResult.name}\nMatch: $percentage%",
-                                Toast.LENGTH_LONG
-                            ).show()
-                            finish()
-                        } else {
-                            Toast.makeText(
-                                this@SecondActivity,
-                                "❌ ${attendanceResult.message}",
-                                Toast.LENGTH_LONG
-                            ).show()
-                            resetLogic()
-                        }
-                    }
-                } else {
-                    runOnUiThread {
-                        val percentage = (similarity * 100).toInt()
-                        Toast.makeText(
-                            this@SecondActivity,
-                            "❌ Face Not Recognized\nMatch: $percentage% (Need ${(SIMILARITY_THRESHOLD * 100).toInt()}%)",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        resetLogic()
+                runOnUiThread {
+                    if (response.statusCode in 200..299 && respJson.optBoolean("success", false)) {
+                        val name = respJson.optString("match_id", "Unknown")
+                        Toast.makeText(this, "🎉 ATTENDANCE MARKED: $name", Toast.LENGTH_LONG).show()
+                    } else {
+                        val message = respJson.optString("message", "Face Not Recognized")
+                        Toast.makeText(this, "❌ $message", Toast.LENGTH_LONG).show()
                     }
                 }
             } catch (e: Exception) {
@@ -387,6 +339,25 @@ class SecondActivity : ComponentActivity() {
         }
     }
 
+    private fun sendPostRequest(urlString: String, json: JSONObject): SecondApiResponse {
+        val url = URL(urlString)
+        val conn = url.openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.doOutput = true
+        conn.connectTimeout = 3000
+        conn.readTimeout = 5000
+
+        OutputStreamWriter(conn.outputStream).use { writer ->
+            writer.write(json.toString())
+            writer.flush()
+        }
+
+        val statusCode = conn.responseCode
+        val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+        return SecondApiResponse(statusCode, body)
+    }
 
     private fun resetLogic() {
         blinkDetected = false
