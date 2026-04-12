@@ -2,7 +2,7 @@
 
 Android + local network face attendance prototype with Flask (WSGI) backend and mDNS-based server discovery.
 
-## 🎯 Overview
+##  Overview
 FaceAttendApp-proto is a classroom attendance system where:
 - the **Android app** captures a face embedding,
 - the **local Flask server** stores embeddings at registration time,
@@ -10,17 +10,17 @@ FaceAttendApp-proto is a classroom attendance system where:
 
 The app discovers the server using mDNS (`_faceattend._tcp`) so students and teachers do not need to type IP addresses manually.
 
-## ✨ Current Features
-- ✅ **Classroom-range attendance boundary via hotspot/LAN** (only devices connected in-range can reach server)
-- ✅ **Anti-proxy by proximity**: students outside classroom hotspot range cannot submit attendance
-- ✅ Registration-number-based attendance verification (no cross-student nearest-neighbor marking)
-- ✅ Local JSON embedding store (`student_embeddings.json`)
-- ✅ Attendance log export in CSV (`attendance.csv`)
-- ✅ Android mDNS server discovery support
-- ✅ Offline/local-network operation (no cloud requirement)
-- ✅ Status-aware Android networking (reads JSON from both success and error responses)
+##  Current Features
+-  **Classroom-range attendance boundary via hotspot/LAN** (only devices connected in-range can reach server)
+-  **Anti-proxy by proximity**: students outside classroom hotspot range cannot submit attendance
+-  Registration-number-based attendance verification (no cross-student nearest-neighbor marking)
+-  Local JSON embedding store (`student_embeddings.json`)
+-  Attendance log export in CSV (`attendance.csv`)
+-  Android mDNS server discovery support
+-  Offline/local-network operation (no cloud requirement)
+-  Status-aware Android networking (reads JSON from both success and error responses)
 
-## 🧱 Project Structure
+##  Project Structure
 
 ```text
 FaceAttendApp-proto/
@@ -35,7 +35,7 @@ FaceAttendApp-proto/
 └── PROJECT_GUIDE.md                    # Full setup and operational guide
 ```
 
-## 🚀 Quick Start
+##  Quick Start
 
 ### 1) Start the backend server
 
@@ -67,13 +67,13 @@ Expected startup output includes:
 
 Attendance is marked only if the face matches that specific registration number.
 
-### 🔒 Classroom-Only Attendance Enforcement (Important)
+###  Classroom-Only Attendance Enforcement (Important)
 - The system is designed to run on a **teacher-controlled hotspot/local network**.
 - Only phones physically inside hotspot coverage can connect to the server and call attendance APIs.
 - This creates a practical classroom boundary and helps block remote/proxy attempts from outside range.
 - Combined with face verification, this gives two-layer control: **network proximity + identity check**.
 
-## 🔌 Backend API (Current)
+## Backend API (Current)
 
 ### `GET /`
 Health indicator.
@@ -125,7 +125,7 @@ Example:
 MATCH_THRESHOLD=0.85 PORT=5000 python server.py
 ```
 
-## 🛠️ Troubleshooting
+## Troubleshooting
 
 ### Server discovered but registration/attendance fails
 - Confirm server and phone are on same network.
@@ -147,5 +147,5 @@ MATCH_THRESHOLD=0.85 PORT=5000 python server.py
 ## 📄 Documentation
 - `PROJECT_GUIDE.md` — complete installation, architecture, deployment notes, and troubleshooting.
 
-## 👨‍💻 Author
+## Author
 Arnav Garg
