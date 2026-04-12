@@ -44,12 +44,18 @@ class SecondActivity : ComponentActivity() {
     private var blinkDetected = false
     private var isProcessing = false
 
+    // Capture multiple embeddings in one registration session
+    private val registrationEmbeddings = mutableListOf<FloatArray>()
+    private val requiredRegistrationSamples = 3
+
     private val eyeClosedThreshold = 0.4f
     private val eyeOpenThreshold = 0.7f
-    private val minFaceSize = 0.15f
-    private val maxHeadRotationY = 15f
-    private val maxHeadRotationZ = 15f
-    private val similarityThreshold = 0.65f
+    private val minFaceSize = 0.14f
+    private val maxHeadRotationY = 18f
+    private val maxHeadRotationZ = 18f
+
+    // Lowered slightly for easier recognition with multiple stored templates
+    private val similarityThreshold = 0.58f
 
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
@@ -69,9 +75,9 @@ class SecondActivity : ComponentActivity() {
         Toast.makeText(
             this,
             if (isRegistrationMode) {
-                "REGISTERING: $currentRegNo\nBlink to Save"
+                "REGISTERING: $currentRegNo\nBlink 3 times to capture face samples"
             } else {
-                "MARKING ATTENDANCE\nBlink to Verify"
+                "MARKING ATTENDANCE\nBlink to verify"
             },
             Toast.LENGTH_LONG
         ).show()
@@ -149,12 +155,8 @@ class SecondActivity : ComponentActivity() {
 
                 val face = faces[0]
                 val qualityCheck = checkFaceQuality(face, viewWidth, viewHeight)
-
                 if (!qualityCheck.first) {
                     faceOverlay.setFace(RectF(face.boundingBox), viewWidth, viewHeight, false)
-                    if (!isProcessing && !blinkDetected) {
-                        Log.w("FaceQuality", qualityCheck.second)
-                    }
                     return@addOnSuccessListener
                 }
 
@@ -162,7 +164,6 @@ class SecondActivity : ComponentActivity() {
 
                 val left = face.leftEyeOpenProbability
                 val right = face.rightEyeOpenProbability
-
                 if (left == null || right == null) return@addOnSuccessListener
 
                 val avg = (left + right) / 2f
@@ -178,7 +179,7 @@ class SecondActivity : ComponentActivity() {
                             try {
                                 val embedding = faceNetImproved.getFaceEmbedding(faceBitmap)
                                 if (isRegistrationMode) {
-                                    registerUserImproved(embedding)
+                                    captureRegistrationSample(embedding)
                                 } else {
                                     verifyUserImproved(embedding)
                                 }
@@ -217,12 +218,8 @@ class SecondActivity : ComponentActivity() {
         val headYaw = face.headEulerAngleY
         val headRoll = face.headEulerAngleZ
 
-        if (abs(headYaw) > maxHeadRotationY) {
+        if (abs(headYaw) > maxHeadRotationY || abs(headRoll) > maxHeadRotationZ) {
             return Pair(false, "Face camera directly")
-        }
-
-        if (abs(headRoll) > maxHeadRotationZ) {
-            return Pair(false, "Keep head straight")
         }
 
         val box = face.boundingBox
@@ -236,21 +233,40 @@ class SecondActivity : ComponentActivity() {
         return Pair(true, "Good quality")
     }
 
-    private fun registerUserImproved(embedding: FloatArray) {
-        Toast.makeText(this, "Saving registration...", Toast.LENGTH_SHORT).show()
+    private fun captureRegistrationSample(embedding: FloatArray) {
+        registrationEmbeddings.add(embedding)
+
+        val captured = registrationEmbeddings.size
+        Toast.makeText(
+            this,
+            "Captured sample $captured/$requiredRegistrationSamples",
+            Toast.LENGTH_SHORT
+        ).show()
+
+        if (captured >= requiredRegistrationSamples) {
+            registerUserImproved()
+        } else {
+            // Allow next blink sample
+            resetLogic()
+        }
+    }
+
+    private fun registerUserImproved() {
+        Toast.makeText(this, "Saving ${registrationEmbeddings.size} face samples...", Toast.LENGTH_SHORT)
+            .show()
 
         lifecycleScope.launch {
             try {
-                val result = repository.registerUser(
+                val result = repository.registerUserBatch(
                     registrationNumber = currentRegNo,
                     name = currentRegNo,
-                    embedding = embedding
+                    embeddings = registrationEmbeddings.toList()
                 )
 
                 if (result.success) {
                     Toast.makeText(
                         this@SecondActivity,
-                        "Registered successfully!",
+                        "Registered successfully with ${registrationEmbeddings.size} samples!",
                         Toast.LENGTH_LONG
                     ).show()
                     finish()
@@ -270,13 +286,21 @@ class SecondActivity : ComponentActivity() {
         }
     }
 
-    private fun verifyUserImproved(embedding: FloatArray) {
+    private fun verifyUserImproved(liveEmbedding: FloatArray) {
         Toast.makeText(this, "Verifying identity...", Toast.LENGTH_SHORT).show()
 
         lifecycleScope.launch {
             try {
                 val embeddingsResult = repository.getEmbeddings(currentRegNo)
-                if (!embeddingsResult.success || embeddingsResult.embedding.isEmpty()) {
+                val storedEmbeddings = embeddingsResult.embeddings.ifEmpty {
+                    if (embeddingsResult.embedding.isNotEmpty()) {
+                        listOf(embeddingsResult.embedding)
+                    } else {
+                        emptyList()
+                    }
+                }
+
+                if (!embeddingsResult.success || storedEmbeddings.isEmpty()) {
                     Toast.makeText(
                         this@SecondActivity,
                         "No registered face found for $currentRegNo",
@@ -286,22 +310,23 @@ class SecondActivity : ComponentActivity() {
                     return@launch
                 }
 
-                val similarity = EmbeddingComparator.cosineSimilarity(
-                    embedding,
-                    embeddingsResult.embedding
-                )
+                // Best-match across all saved templates
+                val bestSimilarity = storedEmbeddings.maxOf {
+                    EmbeddingComparator.cosineSimilarity(liveEmbedding, it)
+                }
 
-                if (similarity >= similarityThreshold) {
-                    val attendanceResult = repository.markAttendance(currentRegNo, similarity)
+                if (bestSimilarity >= similarityThreshold) {
+                    val attendanceResult = repository.markAttendance(currentRegNo, bestSimilarity)
                     Toast.makeText(
                         this@SecondActivity,
                         if (attendanceResult.success) {
-                            "Attendance marked (${String.format("%.1f", similarity * 100)}%)"
+                            "Attendance marked (${String.format("%.1f", bestSimilarity * 100)}%)"
                         } else {
                             attendanceResult.message
                         },
                         Toast.LENGTH_LONG
                     ).show()
+
                     if (attendanceResult.success) {
                         finish()
                     } else {
@@ -310,7 +335,7 @@ class SecondActivity : ComponentActivity() {
                 } else {
                     Toast.makeText(
                         this@SecondActivity,
-                        "Face does not match (${String.format("%.1f", similarity * 100)}%)",
+                        "Face mismatch (${String.format("%.1f", bestSimilarity * 100)}%). Try better lighting.",
                         Toast.LENGTH_LONG
                     ).show()
                     resetLogic()
