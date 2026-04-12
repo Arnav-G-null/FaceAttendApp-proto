@@ -14,28 +14,45 @@ class AttendanceRepository {
 
     private fun getServerUrl() = AppServerConfig.serverUrl
 
-    /**
-     * Register a new user with face embedding
-     */
     suspend fun registerUser(
         registrationNumber: String,
         name: String,
         embedding: FloatArray,
         photoBase64: String? = null
+    ): RegistrationResult = registerUserBatch(
+        registrationNumber = registrationNumber,
+        name = name,
+        embeddings = listOf(embedding),
+        photoBase64 = photoBase64
+    )
+
+    /**
+     * Register one or more face embeddings for the same user.
+     */
+    suspend fun registerUserBatch(
+        registrationNumber: String,
+        name: String,
+        embeddings: List<FloatArray>,
+        photoBase64: String? = null
     ): RegistrationResult = withContext(Dispatchers.IO) {
         try {
-            val json = JSONObject().apply {
-                put("reg_no", registrationNumber)  // Server expects "reg_no"
-                put("embedding", JSONArray(embedding.toList()))
+            val embeddingsJson = JSONArray().apply {
+                embeddings.forEach { emb ->
+                    put(JSONArray(emb.toList()))
+                }
             }
 
-            Log.d("Repository", "Registering: $registrationNumber with ${embedding.size}D embedding")
-            Log.d("Repository", "Server URL: ${getServerUrl()}/register")
+            val json = JSONObject().apply {
+                put("reg_no", registrationNumber)
+                put("embeddings", embeddingsJson)
+                // Backward compatibility (server can still read single embedding field)
+                if (embeddings.isNotEmpty()) {
+                    put("embedding", JSONArray(embeddings.first().toList()))
+                }
+            }
 
+            Log.d("Repository", "Registering: $registrationNumber with ${embeddings.size} samples")
             val result = sendPostRequest("${getServerUrl()}/register", json)
-
-            Log.d("Repository", "Response code: ${result.statusCode}")
-            Log.d("Repository", "Response body: ${result.body}")
 
             if (result.statusCode in 200..299) {
                 val responseJson = JSONObject(result.body.ifBlank { "{}" })
@@ -45,65 +62,61 @@ class AttendanceRepository {
                 )
             } else {
                 val responseJson = JSONObject(result.body.ifBlank { "{}" })
-                Log.e("Repository", "Registration failed: ${result.body}")
                 RegistrationResult(
                     success = false,
                     message = responseJson.optString("message", "Registration failed: ${result.statusCode}")
                 )
             }
         } catch (e: Exception) {
-            Log.e("Repository", "Error: ${e.message}", e)
-            e.printStackTrace()
-            RegistrationResult(
-                success = false,
-                message = "Error: ${e.message ?: "Unknown error"}"
-            )
+            Log.e("Repository", "registerUserBatch error: ${e.message}", e)
+            RegistrationResult(false, "Error: ${e.message ?: "Unknown error"}")
         }
     }
 
-    /**
-     * Get face embeddings for a registered user
-     */
     suspend fun getEmbeddings(registrationNumber: String): EmbeddingResult = withContext(Dispatchers.IO) {
         try {
             val result = sendGetRequest("${getServerUrl()}/embeddings/$registrationNumber")
 
             if (result.statusCode in 200..299) {
                 val responseJson = JSONObject(result.body)
-                val embeddingArray = responseJson.getJSONArray("embedding")
-                val embeddingList = mutableListOf<Float>()
-                for (i in 0 until embeddingArray.length()) {
-                    embeddingList.add(embeddingArray.getDouble(i).toFloat())
+
+                val allEmbeddings = mutableListOf<FloatArray>()
+
+                // New format: embeddings: [[...], [...]]
+                if (responseJson.has("embeddings")) {
+                    val embeddingsArray = responseJson.getJSONArray("embeddings")
+                    for (i in 0 until embeddingsArray.length()) {
+                        val embArray = embeddingsArray.getJSONArray(i)
+                        val emb = FloatArray(embArray.length()) { idx -> embArray.getDouble(idx).toFloat() }
+                        allEmbeddings.add(emb)
+                    }
                 }
 
-                Log.d("Repository", "Got embeddings: ${embeddingList.size}D")
+                // Backward compatibility: embedding: [...]
+                if (allEmbeddings.isEmpty() && responseJson.has("embedding")) {
+                    val embeddingArray = responseJson.getJSONArray("embedding")
+                    val emb = FloatArray(embeddingArray.length()) { i ->
+                        embeddingArray.getDouble(i).toFloat()
+                    }
+                    allEmbeddings.add(emb)
+                }
 
                 EmbeddingResult(
-                    success = true,
-                    name = responseJson.getString("name"),
-                    embedding = embeddingList.toFloatArray()
+                    success = allEmbeddings.isNotEmpty(),
+                    name = responseJson.optString("name", registrationNumber),
+                    embedding = allEmbeddings.firstOrNull() ?: floatArrayOf(),
+                    embeddings = allEmbeddings
                 )
             } else {
                 Log.e("Repository", "Get embeddings failed: ${result.body}")
-                EmbeddingResult(
-                    success = false,
-                    name = "",
-                    embedding = floatArrayOf()
-                )
+                EmbeddingResult(false, "", floatArrayOf(), emptyList())
             }
         } catch (e: Exception) {
             Log.e("Repository", "Error getting embeddings: ${e.message}", e)
-            EmbeddingResult(
-                success = false,
-                name = "",
-                embedding = floatArrayOf()
-            )
+            EmbeddingResult(false, "", floatArrayOf(), emptyList())
         }
     }
 
-    /**
-     * Mark attendance for a user
-     */
     suspend fun markAttendance(
         registrationNumber: String,
         similarity: Float
@@ -124,7 +137,6 @@ class AttendanceRepository {
                 )
             } else {
                 val responseJson = JSONObject(result.body.ifBlank { "{}" })
-                Log.e("Repository", "Mark attendance failed: ${result.body}")
                 AttendanceResult(
                     success = false,
                     message = responseJson.optString("message", "Failed to mark attendance")
@@ -132,10 +144,7 @@ class AttendanceRepository {
             }
         } catch (e: Exception) {
             Log.e("Repository", "Error marking attendance: ${e.message}", e)
-            AttendanceResult(
-                success = false,
-                message = "Error: ${e.message ?: "Unknown error"}"
-            )
+            AttendanceResult(false, "Error: ${e.message ?: "Unknown error"}")
         }
     }
 
@@ -162,9 +171,6 @@ class AttendanceRepository {
             val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
 
             return ApiResponse(statusCode, body)
-        } catch (e: Exception) {
-            Log.e("Repository", "POST request failed: ${e.message}", e)
-            throw e
         } finally {
             conn?.disconnect()
         }
@@ -184,16 +190,12 @@ class AttendanceRepository {
             val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
 
             return ApiResponse(statusCode, body)
-        } catch (e: Exception) {
-            Log.e("Repository", "GET request failed: ${e.message}", e)
-            throw e
         } finally {
             conn?.disconnect()
         }
     }
 }
 
-// Simple result classes
 data class RegistrationResult(
     val success: Boolean,
     val message: String
@@ -202,7 +204,8 @@ data class RegistrationResult(
 data class EmbeddingResult(
     val success: Boolean,
     val name: String,
-    val embedding: FloatArray
+    val embedding: FloatArray,
+    val embeddings: List<FloatArray> = emptyList()
 )
 
 data class AttendanceResult(
