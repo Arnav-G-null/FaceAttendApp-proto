@@ -224,7 +224,12 @@ class MainActivity : ComponentActivity() {
 
                 runOnUiThread {
                     if (response.statusCode in 200..299 && respJson.optBoolean("exists", false)) {
-                        Toast.makeText(this, "Registration Number already exists.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            this,
+                            "Reg No already exists. Capturing extra samples to improve accuracy.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        startCameraActivity(regNo, isRegistration = true)
                     } else if (response.statusCode in 200..299) {
                         startCameraActivity(regNo, isRegistration = true)
                     } else {
